@@ -1,0 +1,13 @@
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY client/package*.json ./
+RUN npm install
+COPY client ./
+ARG VITE_API_URL=
+ARG VITE_PUBLIC_URL=
+ARG VITE_YAPE_PHONE=
+ARG VITE_YAPE_QR_VALUE=
+ENV VITE_API_URL=$VITE_API_URL VITE_PUBLIC_URL=$VITE_PUBLIC_URL VITE_YAPE_PHONE=$VITE_YAPE_PHONE VITE_YAPE_QR_VALUE=$VITE_YAPE_QR_VALUE
+RUN npm run build
+EXPOSE 5173
+CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173"]

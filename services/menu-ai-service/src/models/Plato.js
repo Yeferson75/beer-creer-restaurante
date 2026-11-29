@@ -1,0 +1,22 @@
+import mongoose from 'mongoose';
+
+const platoSchema = new mongoose.Schema({
+  nombre: { type: String, required: true },
+  nombreNormalizado: { type: String, select: false },
+  categoria: { type: String, enum: ['Cervezas', 'Piqueos', 'Entradas', 'Fondos', 'Bebidas', 'Postres', 'Combos'], required: true },
+  descripcion: String,
+  ingredientes: [String],
+  precio: { type: Number, required: true },
+  imagen: String,
+  etiquetas: [String],
+  tiempoPreparacion: { type: Number, default: 15 },
+  opciones: [{ nombre: String, valores: [String] }],
+  disponible: { type: Boolean, default: true }
+}, { timestamps: true, autoIndex: false });
+
+platoSchema.index(
+  { nombreNormalizado: 1 },
+  { unique: true, partialFilterExpression: { nombreNormalizado: { $type: 'string' } }, name: 'nombre_normalizado_unique' }
+);
+
+export default mongoose.model('Plato', platoSchema);

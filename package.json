@@ -1,0 +1,25 @@
+{
+  "name": "beer-creer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "client",
+    "services/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n gateway,menu,orders,billing,web -c cyan,yellow,green,magenta,blue \"npm:dev:gateway\" \"npm:dev:menu\" \"npm:dev:orders\" \"npm:dev:billing\" \"npm:dev:client\"",
+    "dev:gateway": "npm --prefix services/gateway run dev",
+    "dev:menu": "npm --prefix services/menu-ai-service run dev",
+    "dev:orders": "npm --prefix services/orders-service run dev",
+    "dev:billing": "npm --prefix services/billing-service run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "allowScripts": {
+    "esbuild": true
+  }
+}
