@@ -3,9 +3,11 @@ import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
 import Pedido from './models/Pedido.js';
+import PedidoActividad from './models/PedidoActividad.js';
 import Plato from './models/Plato.js';
 import CuentaCerrada from './models/CuentaCerrada.js';
 import { connectDatabase } from '../../common/database.js';
+import { requireStaff } from '../../common/staff-auth.js';
 
 const app = express();
 app.use(cors());
@@ -13,6 +15,8 @@ app.use(express.json({ limit: '1mb' }));
 app.get('/health', (_req, res) => res.json({ ok: true, servicio: 'orders-service' }));
 const cobroAlEnviar = () => process.env.COBRO_AL_ENVIAR !== 'false';
 app.get('/api/configuracion', (_req, res) => res.json({ cobroAlEnviar: cobroAlEnviar() }));
+const recordActivity = activity => PedidoActividad.create(activity).catch(error => console.error('No se pudo registrar actividad del pedido:', error.message));
+const activitySnapshot = pedido => ({ pedidoId: String(pedido._id), numeroMesa: pedido.numeroMesa, items: (pedido.items || []).map(item => ({ nombre: item.nombre, cantidad: item.cantidad })), total: pedido.total, estado: pedido.estado, estadoPago: pedido.estadoPago });
 async function priceAndPrepare(items) {
   if (!Array.isArray(items) || !items.length || items.length > 30) throw Object.assign(new Error('El pedido debe incluir entre 1 y 30 platos.'), { status: 400 });
   const normalized = items.map(i => {
@@ -36,6 +40,7 @@ app.post('/api/pedidos', async (req, res, next) => {
     const { cooked, total, estimated } = await priceAndPrepare(items);
     const pendingPayment = cobroAlEnviar();
     const pedido = await Pedido.create({ numeroMesa: mesa, items: cooked, tiempoEstimadoMinutos: estimated, estado: pendingPayment ? 'pendiente_pago' : 'en_preparacion', estadoPago: 'pendiente', total });
+    void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_creado', actor: 'cliente' });
     res.status(201).json(pedido);
   } catch (error) { next(error); }
 });
@@ -46,7 +51,7 @@ app.patch('/api/pedidos/:id', async (req, res, next) => {
     if (pedido.estadoPago === 'pagado' || pedido.estado !== 'pendiente_pago') return res.status(409).json({ error: 'Solo puedes editar un pedido pendiente de pago y aún no enviado a cocina.' });
     const { cooked, total, estimated } = await priceAndPrepare(req.body.items);
     pedido.items = cooked; pedido.total = total; pedido.tiempoEstimadoMinutos = estimated;
-    await pedido.save(); res.json(pedido);
+    await pedido.save(); void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_modificado', actor: 'cliente' }); res.json(pedido);
   } catch (error) { next(error); }
 });
 app.delete('/api/pedidos/:id', async (req, res, next) => {
@@ -54,18 +59,30 @@ app.delete('/api/pedidos/:id', async (req, res, next) => {
     const pedido = await Pedido.findById(req.params.id);
     if (!pedido) return res.status(404).json({ error: 'Pedido no encontrado.' });
     if (pedido.estadoPago === 'pagado' || pedido.estado !== 'pendiente_pago') return res.status(409).json({ error: 'Solo puedes cancelar un pedido pendiente de pago y aún no enviado a cocina.' });
-    await pedido.deleteOne(); res.json({ ok: true, id: req.params.id });
+    await pedido.deleteOne(); void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_cancelado', actor: 'cliente' }); res.json({ ok: true, id: req.params.id });
   } catch (error) { next(error); }
 });
-app.get('/api/pedidos', async (req, res, next) => {
+const listOrders = async (req, res, next) => {
   try {
     const filter = {};
     if (req.query.mesa) filter.numeroMesa = Number(req.query.mesa);
     if (req.query.estadoPago === 'pendiente') filter.estadoPago = { $ne: 'pagado' };
     res.json(await Pedido.find(filter).sort({ fecha: -1 }).limit(200));
   } catch (error) { next(error); }
+};
+app.get('/api/pedidos', (req, res, next) => {
+  if (req.query.estadoPago === 'todos') return requireStaff()(req, res, () => listOrders(req, res, next));
+  return listOrders(req, res, next);
 });
-app.patch('/api/pedidos/:id/estado', async (req, res, next) => {
+app.get('/api/pedidos/admin', requireStaff(), async (_req, res, next) => {
+  try { return res.json(await Pedido.find({}).sort({ fecha: -1 }).limit(300)); }
+  catch (error) { return next(error); }
+});
+app.get('/api/pedidos/admin/actividad', requireStaff(), async (_req, res, next) => {
+  try { return res.json(await PedidoActividad.find({}).sort({ fecha: -1 }).limit(300).lean()); }
+  catch (error) { return next(error); }
+});
+app.patch('/api/pedidos/:id/estado', requireStaff('admin', 'manager', 'waiter', 'kitchen'), async (req, res, next) => {
   try {
     const estados = ['en_preparacion', 'listo', 'entregado'];
     if (!estados.includes(req.body.estado)) return res.status(400).json({ error: 'Estado no válido.' });
@@ -76,6 +93,7 @@ app.patch('/api/pedidos/:id/estado', async (req, res, next) => {
     if (req.body.estado === 'en_preparacion' && cobroAlEnviar() && pedido.estadoPago !== 'pagado') return res.status(409).json({ error: 'El pedido requiere pago confirmado antes de entrar a preparación.' });
     pedido.estado = req.body.estado;
     await pedido.save();
+    void recordActivity({ ...activitySnapshot(pedido), accion: `estado_${req.body.estado}`, actor: 'personal', rol: req.staff.role });
     res.json(pedido);
   } catch (error) { next(error); }
 });

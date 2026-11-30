@@ -11,6 +11,12 @@ services:
     environment:
       MONGODB_URI: mongodb://mongo:27017/restaurante_db
       MENU_AI_PORT: 4001
+      ADMIN_PIN: ${ADMIN_PIN:-}
+      DEV_ADMIN_PIN: ${DEV_ADMIN_PIN:-}
+      MANAGER_PIN: ${MANAGER_PIN:-}
+      WAITER_PIN: ${WAITER_PIN:-}
+      KITCHEN_PIN: ${KITCHEN_PIN:-}
+      CASHIER_PIN: ${CASHIER_PIN:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
     depends_on: [mongo]

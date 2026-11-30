@@ -11,6 +11,7 @@ const platoSchema = new mongoose.Schema({
   etiquetas: [String],
   tiempoPreparacion: { type: Number, default: 15 },
   opciones: [{ nombre: String, valores: [String] }],
+  esMenuDelDia: { type: Boolean, default: false },
   disponible: { type: Boolean, default: true }
 }, { timestamps: true, autoIndex: false });
 

@@ -31,6 +31,10 @@ Edita `.env` en la raíz. El backend lee `MONGODB_URI`; si no está definida, us
 
 El cobro previo al envío está activo por defecto (`COBRO_AL_ENVIAR=true`). Para acumular consumos en cuenta y cobrarlos al final, usa `COBRO_AL_ENVIAR=false` en el entorno del servicio de pedidos.
 
+El acceso interno es solo para personal: `ADMIN_PIN` (administración), y opcionalmente `MANAGER_PIN`, `WAITER_PIN`, `KITCHEN_PIN` y `CASHIER_PIN`, se configuran únicamente en el entorno backend de `menu-ai-service`. En desarrollo local, si `ADMIN_PIN` está vacío y `NODE_ENV` no es `production`, el servicio genera un PIN aleatorio temporal y lo muestra en su propia consola; puedes fijarlo localmente con `DEV_ADMIN_PIN`. En producción no hay PIN por defecto: configura `ADMIN_PIN` y los roles que necesites antes de iniciar el servicio. No reutilices ni publiques estos códigos.
+
+El panel abre dentro de la misma pantalla. Las sesiones usan tokens aleatorios revocables, se almacenan con hash en MongoDB, expiran a las 12 horas y se guardan en `localStorage` del navegador hasta cerrar sesión o expirar. Administración y gerencia pueden gestionar platos; los roles de cocina/mozo pueden supervisar pedidos y actualizar su atención según las transiciones permitidas; caja puede consultar pedidos y comprobantes.
+
 El recomendador siempre consulta los platos disponibles de MongoDB y admite peticiones combinadas. Si `GEMINI_API_KEY` está configurada, usa Gemini (modelo configurable con `GEMINI_MODEL`, por defecto `gemini-3.8-flash`). Sin esa clave conserva Ollama local (`OLLAMA_URL`, `OLLAMA_MODEL`) y el evaluador local cuando Ollama no está disponible. Las recomendaciones del modelo se validan contra los documentos reales antes de mostrarse.
 
 Para configurar los cobros Yape, copia `client/.env.example` a `client/.env` y coloca los datos oficiales de tu negocio:

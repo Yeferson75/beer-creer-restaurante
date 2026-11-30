@@ -1,15 +1,64 @@
 import '../../common/env.js';
 import express from 'express';
 import cors from 'cors';
+import mongoose from 'mongoose';
+import { randomInt, timingSafeEqual } from 'node:crypto';
 import Plato from './models/Plato.js';
 import { seedInitialMenu } from './seed-runner.js';
 import { connectDatabase } from '../../common/database.js';
 import { recommend } from './recommender.js';
+import { issueStaffSession, requireStaff, revokeStaffSession } from '../../common/staff-auth.js';
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 app.get('/health', (_req, res) => res.json({ ok: true, servicio: 'menu-ai-service' }));
+const devAdminPin = process.env.NODE_ENV === 'production' ? '' : (process.env.DEV_ADMIN_PIN?.trim() || String(randomInt(100000, 1000000)));
+if (!process.env.ADMIN_PIN?.trim() && process.env.NODE_ENV !== 'production') console.warn(`[personal] PIN de desarrollo temporal para administrador: ${devAdminPin}`);
+const staffPinEntries = [
+  { role: 'admin', displayName: 'Administrador', pin: process.env.ADMIN_PIN?.trim() || devAdminPin },
+  { role: 'manager', displayName: 'Gerencia', pin: process.env.MANAGER_PIN?.trim() },
+  { role: 'waiter', displayName: 'Mozo', pin: process.env.WAITER_PIN?.trim() },
+  { role: 'kitchen', displayName: 'Cocina / barra', pin: process.env.KITCHEN_PIN?.trim() },
+  { role: 'cashier', displayName: 'Caja', pin: process.env.CASHIER_PIN?.trim() }
+].filter(entry => entry.pin);
+const matchStaffPin = pin => staffPinEntries.find(entry => {
+  const received = Buffer.from(String(pin || ''));
+  const expected = Buffer.from(entry.pin);
+  return received.length === expected.length && timingSafeEqual(received, expected);
+});
+const listField = value => Array.isArray(value) ? value.map(String).map(x => x.trim()).filter(Boolean) : typeof value === 'string' ? value.split(',').map(x => x.trim()).filter(Boolean) : [];
+const booleanField = value => value === true || value === 'true' || value === 1 || value === '1';
+const adminDishFields = ['nombre', 'descripcion', 'categoria', 'precio', 'imagen', 'ingredientes', 'etiquetas', 'tiempoPreparacion', 'opciones', 'esMenuDelDia', 'disponible'];
+const pickDishFields = body => {
+  const dish = {};
+  for (const field of adminDishFields) if (body?.[field] !== undefined) dish[field] = body[field];
+  if (dish.nombre !== undefined) dish.nombre = String(dish.nombre).trim();
+  if (dish.descripcion !== undefined) dish.descripcion = String(dish.descripcion).trim();
+  if (dish.imagen !== undefined) dish.imagen = String(dish.imagen).trim();
+  if (dish.precio !== undefined) dish.precio = Number(dish.precio);
+  if (dish.tiempoPreparacion !== undefined) dish.tiempoPreparacion = Number(dish.tiempoPreparacion);
+  if (dish.ingredientes !== undefined) dish.ingredientes = listField(dish.ingredientes);
+  if (dish.etiquetas !== undefined) dish.etiquetas = listField(dish.etiquetas);
+  if (dish.esMenuDelDia !== undefined) dish.esMenuDelDia = booleanField(dish.esMenuDelDia);
+  if (dish.disponible !== undefined) dish.disponible = booleanField(dish.disponible);
+  return dish;
+};
+app.post('/api/platos/admin/login', (req, res) => {
+  const staff = matchStaffPin(req.body?.pin);
+  if (!staff) return res.status(401).json({ error: 'PIN de personal inválido.' });
+  return issueStaffSession(staff)
+    .then(session => res.json({ ok: true, token: session.token, role: session.role, displayName: session.displayName, expiresAt: session.expiresAt }))
+    .catch(error => res.status(500).json({ error: 'No se pudo iniciar la sesión de personal.' }));
+});
+app.post('/api/platos/admin/logout', requireStaff(), async (req, res) => {
+  try { await revokeStaffSession(req.staff.sessionId); return res.json({ ok: true }); }
+  catch { return res.status(500).json({ error: 'No se pudo cerrar la sesión.' }); }
+});
+app.get('/api/platos/admin', requireStaff('admin', 'manager'), async (_req, res) => {
+  try { return res.json(await Plato.find({}).sort({ categoria: 1, nombre: 1 })); }
+  catch (error) { return res.status(500).json({ error: 'No se pudo cargar el menú administrativo.' }); }
+});
 app.get('/api/platos', async (req, res, next) => {
   try {
     const filter = { disponible: true };
@@ -17,6 +66,26 @@ app.get('/api/platos', async (req, res, next) => {
     if (req.query.q) filter.$or = [{ nombre: new RegExp(req.query.q, 'i') }, { descripcion: new RegExp(req.query.q, 'i') }, { ingredientes: new RegExp(req.query.q, 'i') }];
     res.json(await Plato.find(filter).sort({ categoria: 1, nombre: 1 }));
   } catch (error) { next(error); }
+});
+app.post('/api/platos', requireStaff('admin', 'manager'), async (req, res) => {
+  try { return res.status(201).json(await Plato.create(pickDishFields(req.body))); }
+  catch (error) { return res.status(error.name === 'ValidationError' ? 400 : error.code === 11000 ? 409 : 500).json({ error: error.name === 'ValidationError' ? error.message : error.code === 11000 ? 'Ya existe un plato con ese nombre normalizado.' : 'No se pudo crear el plato.' }); }
+});
+app.patch('/api/platos/:id', requireStaff('admin', 'manager'), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Identificador de plato inválido.' });
+  try {
+    const dish = await Plato.findByIdAndUpdate(req.params.id, { $set: pickDishFields(req.body) }, { new: true, runValidators: true });
+    if (!dish) return res.status(404).json({ error: 'No se encontró el plato.' });
+    return res.json(dish);
+  } catch (error) { return res.status(error.name === 'ValidationError' ? 400 : 500).json({ error: error.name === 'ValidationError' ? error.message : 'No se pudo actualizar el plato.' }); }
+});
+app.delete('/api/platos/:id', requireStaff('admin', 'manager'), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Identificador de plato inválido.' });
+  try {
+    const dish = await Plato.findByIdAndDelete(req.params.id);
+    if (!dish) return res.status(404).json({ error: 'No se encontró el plato.' });
+    return res.json({ ok: true, id: String(dish._id) });
+  } catch { return res.status(500).json({ error: 'No se pudo eliminar el plato.' }); }
 });
 app.post('/api/asistente', async (req, res) => {
   try {

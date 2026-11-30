@@ -6,6 +6,7 @@ import Comprobante from './models/Comprobante.js';
 import Counter from './models/Counter.js';
 import CuentaCerrada from './models/CuentaCerrada.js';
 import { connectDatabase } from '../../common/database.js';
+import { requireStaff } from '../../common/staff-auth.js';
 
 const app = express();
 app.use(cors());
@@ -41,11 +42,11 @@ app.post('/api/pagos', async (req, res, next) => {
     res.status(201).json({ comprobante, pago: { metodoPago, estado: 'registrado', modo: 'demostracion' }, pedidos: pedidos.map(p => ({ id: p._id, estado: p.estado === 'pendiente_pago' ? 'en_preparacion' : p.estado, tiempoEstimadoMinutos: p.tiempoEstimadoMinutos })) });
   } catch (error) { next(error); }
 });
-app.get('/api/comprobantes/:id', async (req, res, next) => {
+app.get('/api/comprobantes/:id', requireStaff(), async (req, res, next) => {
   try { const comprobante = await Comprobante.findById(req.params.id); if (!comprobante) return res.status(404).json({ error: 'Comprobante no encontrado.' }); res.json(comprobante); }
   catch (error) { next(error); }
 });
-app.get('/api/comprobantes', async (req, res, next) => {
+app.get('/api/comprobantes', requireStaff(), async (req, res, next) => {
   try { const filter = req.query.mesa ? { numeroMesa: Number(req.query.mesa) } : {}; res.json(await Comprobante.find(filter).sort({ fecha: -1 }).limit(100)); }
   catch (error) { next(error); }
 });

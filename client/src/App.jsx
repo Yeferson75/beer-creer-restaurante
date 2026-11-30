@@ -5,8 +5,18 @@ import Logo from './Logo.jsx';
 import { API_BASE_URL } from './config.js';
 
 const categories = ['Todos', 'Cervezas', 'Piqueos', 'Fondos', 'Bebidas', 'Postres', 'Combos'];
+const adminCategories = ['Cervezas', 'Piqueos', 'Entradas', 'Fondos', 'Bebidas', 'Postres', 'Combos'];
 const currency = n => `S/ ${Number(n || 0).toFixed(2)}`;
 const imgFallback = 'https://images.unsplash.com/photo-1547592180-85f173990554?auto=format&fit=crop&w=900&q=80';
+const loadStaffSession = () => {
+  localStorage.removeItem('beer-creer-admin-pin');
+  try {
+    const session = JSON.parse(localStorage.getItem('beer-creer-staff-session') || 'null');
+    if (session?.token && session?.expiresAt && new Date(session.expiresAt).getTime() > Date.now()) return session;
+  } catch {}
+  localStorage.removeItem('beer-creer-staff-session');
+  return null;
+};
 const initialMesa = () => { const raw = new URLSearchParams(location.search).get('mesa'); if (raw !== null) { const q = Number(raw); return Number.isInteger(q) && q >= 1 && q <= 12 ? q : 1; } const stored = Number(localStorage.getItem('mesa')); return Number.isInteger(stored) && stored >= 1 && stored <= 12 ? stored : 4; };
 
 function App() {
@@ -25,6 +35,10 @@ function App() {
   const [aiRecommendations, setAiRecommendations] = useState(null);
   const [aiRecommendationMessage, setAiRecommendationMessage] = useState('');
   const [numeroMesas, setNumeroMesas] = useState(12); const [baseUrl, setBaseUrl] = useState(import.meta.env.VITE_PUBLIC_URL?.trim() || window.location.origin); const qrRefs = useRef({});
+  const [staffSession, setStaffSession] = useState(loadStaffSession);
+  const [adminPinDraft, setAdminPinDraft] = useState(''); const [adminLoginOpen, setAdminLoginOpen] = useState(false); const [adminError, setAdminError] = useState('');
+  const [adminPlatos, setAdminPlatos] = useState([]); const [adminLoading, setAdminLoading] = useState(false);
+  const [staffOrders, setStaffOrders] = useState([]); const [staffActivity, setStaffActivity] = useState([]); const [staffReceipts, setStaffReceipts] = useState([]); const [staffActivityLoading, setStaffActivityLoading] = useState(false);
   const previousStates = useRef({});
   const yapePhone = import.meta.env.VITE_YAPE_PHONE || '';
   const yapeQR = import.meta.env.VITE_YAPE_QR_VALUE || '';
@@ -32,8 +46,62 @@ function App() {
   const api = async (path, options = {}) => {
     const response = await fetch(`${API_BASE_URL}${path}`, { headers: { 'Content-Type': 'application/json' }, ...options });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'No se pudo completar la solicitud.');
+    if (!response.ok) { const error = new Error(data.error || 'No se pudo completar la solicitud.'); error.status = response.status; throw error; }
     return data;
+  };
+  const staffApi = async (path, options = {}, session = staffSession) => {
+    if (!session?.token) throw new Error('Inicia sesión como personal autorizado para continuar.');
+    try { return await api(path, {
+    ...options,
+      headers: { 'Content-Type': 'application/json', ...options.headers, Authorization: `Bearer ${session.token}` }
+    }); } catch (error) {
+      if (error.status === 401) { localStorage.removeItem('beer-creer-staff-session'); setStaffSession(null); setAdminPlatos([]); setTab('carta'); notify('La sesión de personal expiró. Vuelve a ingresar.'); }
+      throw error;
+    }
+  };
+  const loadAdminMenu = async (session = staffSession) => {
+    setAdminLoading(true);
+    try { setAdminPlatos(await staffApi('/platos/admin', {}, session)); }
+    catch (e) { notify(e.message); }
+    finally { setAdminLoading(false); }
+  };
+  const loadStaffActivity = async (session = staffSession) => {
+    setStaffActivityLoading(true);
+    try {
+      const [orders, activity, receipts] = await Promise.all([
+        staffApi('/pedidos/admin', {}, session),
+        staffApi('/pedidos/admin/actividad', {}, session),
+        staffApi('/comprobantes', {}, session)
+      ]);
+      setStaffOrders(Array.isArray(orders) ? orders : []); setStaffActivity(Array.isArray(activity) ? activity : []); setStaffReceipts(Array.isArray(receipts) ? receipts : []);
+    } catch (e) { notify(e.message); }
+    finally { setStaffActivityLoading(false); }
+  };
+  const loginAdmin = async e => {
+    e.preventDefault();
+    const pin = adminPinDraft.trim();
+    try {
+      const result = await api('/platos/admin/login', { method: 'POST', body: JSON.stringify({ pin }) });
+      const session = { token: result.token, role: result.role, displayName: result.displayName, expiresAt: result.expiresAt };
+      localStorage.setItem('beer-creer-staff-session', JSON.stringify(session)); setStaffSession(session); setAdminPinDraft(''); setAdminError(''); setAdminLoginOpen(false);
+      await loadStaffActivity(session); if (['admin', 'manager'].includes(session.role)) await loadAdminMenu(session); setTab('admin');
+    } catch (error) { setAdminError(error.message); }
+  };
+  const logoutStaff = async () => {
+    try { await staffApi('/platos/admin/logout', { method: 'POST' }); } catch {}
+    localStorage.removeItem('beer-creer-staff-session'); setStaffSession(null); setAdminPlatos([]); setStaffOrders([]); setStaffActivity([]); setStaffReceipts([]); setTab('carta'); notify('Sesión de personal cerrada');
+  };
+  const saveAdminDish = async (dish, id) => {
+    await staffApi(id ? `/platos/${id}` : '/platos', { method: id ? 'PATCH' : 'POST', body: JSON.stringify(dish) });
+    await Promise.all([loadAdminMenu(), loadMenu()]); notify(id ? 'Plato actualizado' : 'Plato agregado');
+  };
+  const deleteAdminDish = async id => {
+    await staffApi(`/platos/${id}`, { method: 'DELETE' });
+    await Promise.all([loadAdminMenu(), loadMenu()]); notify('Plato eliminado');
+  };
+  const toggleAdminDish = async (dish, field) => {
+    await staffApi(`/platos/${dish._id}`, { method: 'PATCH', body: JSON.stringify({ [field]: !dish[field] }) });
+    await Promise.all([loadAdminMenu(), loadMenu()]);
   };
   const notify = message => { setToast(message); setTimeout(() => setToast(''), 2600); };
   const loadMenu = useCallback(async () => { setLoading(true); setError(''); try { setPlatos(await api('/platos')); } catch (e) { setError(e.message); } finally { setLoading(false); } }, []);
@@ -41,7 +109,7 @@ function App() {
   useEffect(() => { api('/configuracion').then(config => setCobroAlEnviar(config.cobroAlEnviar !== false)).catch(() => {}); }, []);
   useEffect(() => { localStorage.setItem('mesa', String(mesa)); localStorage.setItem(`carrito-${mesa}`, JSON.stringify(carrito)); const u = new URL(location.href); u.searchParams.set('mesa', mesa); history.replaceState({}, '', u); }, [mesa, carrito]);
 
-  const visible = useMemo(() => platos.filter(p => (categoria === 'Todos' || p.categoria === categoria || (categoria === 'Piqueos' && p.categoria === 'Entradas')) && `${p.nombre} ${p.descripcion} ${(p.ingredientes || []).join(' ')}`.toLowerCase().includes(busqueda.toLowerCase())), [platos, categoria, busqueda]);
+  const visible = useMemo(() => platos.filter(p => p.disponible !== false && (categoria === 'Todos' || p.categoria === categoria || (categoria === 'Piqueos' && p.categoria === 'Entradas')) && `${p.nombre} ${p.descripcion} ${(p.ingredientes || []).join(' ')}`.toLowerCase().includes(busqueda.toLowerCase())), [platos, categoria, busqueda]);
   const totalItems = carrito.reduce((s, i) => s + i.cantidad, 0);
   const subtotalCarrito = carrito.reduce((s, i) => s + i.precio * i.cantidad, 0);
   const pedidosPendientes = pedidos.filter(p => p.estadoPago !== 'pagado');
@@ -67,18 +135,18 @@ function App() {
   };
   const changeQty = (key, delta) => setCarrito(items => items.map(i => i.key === key ? { ...i, cantidad: i.cantidad + delta } : i).filter(i => i.cantidad > 0));
   const loadOrders = async (mesaNum = mesa) => { try { setPedidos(await api(`/pedidos?mesa=${mesaNum}`)); } catch (e) { notify(e.message); } };
-  const loadKitchenOrders = async () => { try { setPedidos(await api('/pedidos?estadoPago=todos')); } catch (e) { notify(e.message); } };
+  const loadKitchenOrders = async () => { try { setPedidos(await staffApi('/pedidos/admin')); } catch (e) { notify(e.message); } };
   useEffect(() => {
     const refresh = async () => {
       try {
-        const rows = tab === 'cocina' ? await api('/pedidos?estadoPago=todos') : await api(`/pedidos?mesa=${mesa}`);
+        const rows = tab === 'cocina' ? await staffApi('/pedidos/admin') : await api(`/pedidos?mesa=${mesa}`);
         if (tab === 'cocina') for (const p of rows) if (p.estado === 'listo' && previousStates.current[p._id] === 'en_preparacion') notify(`Mozo: mesa ${p.numeroMesa} está lista para recoger.`);
         if (tab !== 'cocina') for (const p of rows) if (p.estado === 'listo' && previousStates.current[p._id] === 'en_preparacion') notify(`¡Tu pedido está listo en la mesa ${mesa}!`);
         previousStates.current = Object.fromEntries(rows.map(p => [p._id, p.estado])); setPedidos(rows);
       } catch {}
     };
     const timer = setInterval(refresh, 4000); return () => clearInterval(timer);
-  }, [tab, mesa]);
+  }, [tab, mesa, staffSession?.token]);
   const sendOrder = async () => {
     if (!carrito.length) return;
     try {
@@ -88,7 +156,7 @@ function App() {
       else setOrderConfirmation({ minutes: order.tiempoEstimadoMinutos || 15 });
     } catch (e) { notify(e.message); }
   };
-  const setOrderStatus = async (id, estado) => { try { await api(`/pedidos/${id}/estado`, { method: 'PATCH', body: JSON.stringify({ estado }) }); await loadKitchenOrders(); notify('Estado actualizado'); } catch (e) { notify(e.message); } };
+  const setOrderStatus = async (id, estado) => { try { const updated = await staffApi(`/pedidos/${id}/estado`, { method: 'PATCH', body: JSON.stringify({ estado }) }); await loadKitchenOrders(); await loadStaffActivity(); notify('Estado actualizado'); return updated; } catch (e) { notify(e.message); return null; } };
   const updatePendingOrder = async (pedido, items) => {
     try {
       if (!items.length) {
@@ -141,15 +209,17 @@ function App() {
     <header className="topbar"><a className="brand" href="#inicio"><Logo/></a><div className="top-actions"><span className="open-status"><i/> Abierto hoy</span><label className="table-picker"><span>Mesa</span><select value={mesa} onChange={e => { const m = Number(e.target.value); setMesa(m); setCarrito(JSON.parse(localStorage.getItem(`carrito-${m}`) || '[]')); }} aria-label="Número de mesa">{Array.from({ length: 12 }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}</select></label><button className="icon-btn bag-btn" onClick={() => setTab('pedido')} aria-label="Ver pedido"><ShoppingBag size={19}/>{totalItems > 0 && <b>{totalItems}</b>}</button></div></header>
     <main id="inicio">
       <section className="hero"><div className="hero-copy"><div className="eyebrow"><span/> CERVEZA FRÍA, BUENA COMPAÑÍA</div><h1>Un brindis<br/><em>por el antojo.</em></h1><p>Buenas cervezas, cocina para compartir<br/>y sobremesa sin apuro.</p><div className="hero-meta"><span><Clock3 size={15}/> Cocina abierta · hasta las 10 pm</span><span><Star size={15} fill="currentColor"/> 4.9 <small>(+240 reseñas)</small></span></div></div><div className="hero-photo"><img src="https://images.unsplash.com/photo-1514933651103-005eec06c04b?auto=format&fit=crop&w=1300&q=90"/><div className="photo-note"><span>✳</span><div><b>Buen gusto, buen momento</b><small>Beer &amp; Creer te espera</small></div></div></div><div className="hero-bottom"><span>ESTÁS EN <b>MESA {mesa}</b></span><a href="#menu">DESCUBRIR LA CARTA <ArrowDown size={14}/></a></div></section>
-      <nav className="section-tabs"><button className={tab === 'carta' ? 'active' : ''} onClick={() => setTab('carta')}>La carta</button><button className={tab === 'pedido' ? 'active' : ''} onClick={() => setTab('pedido')}>Mi pedido {totalItems > 0 && <span className="tab-count">{totalItems}</span>}</button><button className={tab === 'cocina' ? 'active' : ''} onClick={() => { setTab('cocina'); loadKitchenOrders(); }}>Cocina / barra</button><button className={tab === 'mesas' ? 'active' : ''} onClick={() => setTab('mesas')}>Mesas y QR</button><button className="account-tab" onClick={openPayment}><CreditCard size={15}/> Cuenta y pago</button></nav>
+      <nav className="section-tabs"><button className={tab === 'carta' ? 'active' : ''} onClick={() => setTab('carta')}>La carta</button><button className={tab === 'pedido' ? 'active' : ''} onClick={() => setTab('pedido')}>Mi pedido {totalItems > 0 && <span className="tab-count">{totalItems}</span>}</button><button className={tab === 'cocina' ? 'active' : ''} onClick={() => { if (!staffSession) { setAdminError('Ingresa con tu PIN de personal para abrir cocina y barra.'); setAdminLoginOpen(true); return; } setTab('cocina'); loadKitchenOrders(); }}>Cocina / barra</button><button className={tab === 'mesas' ? 'active' : ''} onClick={() => setTab('mesas')}>Mesas y QR</button><button className="account-tab" onClick={openPayment}><CreditCard size={15}/> Cuenta y pago</button></nav>
       {tab === 'carta' && <section id="menu" className="menu-section"><div className="section-heading"><div><div className="eyebrow">CERVEZA, COCINA Y BUENA MESA</div><h2>¿Qué se te antoja?</h2><p>Para brindar, picar y quedarte un ratito más.</p></div><div className="menu-search"><Search size={17}/><input value={busqueda} onChange={e => setBusqueda(e.target.value)} placeholder="Busca tu favorito..."/></div></div><div className="filters">{categories.map(c => <button key={c} onClick={() => setCategoria(c)} className={categoria === c ? 'selected' : ''}>{c}</button>)}</div>{error && <div className="error-box">{error} <button onClick={loadMenu}>Reintentar</button></div>}{loading ? <div className="dish-grid">{Array.from({ length: 6 }, (_, i) => <div className="skeleton" key={i}><div/><span/><span/></div>)}</div> : <div className="dish-grid">{visible.map((p, i) => <DishCard key={p._id} dish={p} onClick={() => { setSeleccionado(p); setNota(''); setExtras([]); }} featured={i === 0}/>)}</div>}{!loading && !visible.length && <EmptyState title="No encontramos ese antojo" text="Prueba con otro nombre o categoría."/>}<div className="chef-note"><span className="chef-icon"><ChefHat size={19}/></span><p><b>¿No sabes qué elegir?</b><br/>Cuéntanos qué te gusta y encontramos algo para ti.</p><button onClick={() => setChatOpen(true)}>Hablar con el asistente <ArrowRight size={15}/></button></div></section>}
       {tab === 'pedido' && <section className="content-panel"><div className="section-heading"><div><div className="eyebrow">TU MESA, TU RITMO</div><h2>Mis pedidos</h2><p>Mesa {mesa} · Estado actualizado automáticamente.</p></div><button className="text-link" onClick={() => setTab('carta')}><ArrowLeft size={15}/> La carta</button></div>{pedidosClienteActivos.map(p => <div className="order-card client-order" key={p._id}><div className="order-top"><b>Pedido #{p._id.slice(-5)}</b><span className={`status status-${p.estado}`}>{p.estado === 'pendiente_pago' ? 'pendiente de pago' : p.estado.replace('_', ' ')}</span></div><p>{p.items.map(i => `${i.cantidad} × ${i.nombre}`).join(' · ')}</p>{p.estado === 'pendiente_pago' && p.estadoPago !== 'pagado' && <div className="pending-edit-list"><b>Editar antes de pagar</b>{p.items.map((item, index) => <div className="pending-edit-row" key={`${item.platoId}-${index}`}><span>{item.nombre}<small>{currency(item.precio)} c/u</small></span><button type="button" aria-label={`Disminuir cantidad de ${item.nombre}`} title="Disminuir cantidad" onClick={() => { const items = p.items.map((x, n) => n === index ? { ...x, cantidad: x.cantidad - 1 } : x).filter(x => x.cantidad > 0); updatePendingOrder(p, items); }}><Minus size={14}/></button><strong aria-label={`Cantidad: ${item.cantidad}`}>{item.cantidad}</strong><button type="button" aria-label={`Aumentar cantidad de ${item.nombre}`} title="Aumentar cantidad" onClick={() => { if (item.cantidad >= 20) return notify('Máximo 20 unidades por plato'); updatePendingOrder(p, p.items.map((x, n) => n === index ? { ...x, cantidad: x.cantidad + 1 } : x)); }}><Plus size={14}/></button><button type="button" className="remove-order-item" aria-label={`Quitar ${item.nombre}`} title={`Quitar ${item.nombre}`} onClick={() => updatePendingOrder(p, p.items.filter((_, n) => n !== index))}><X size={14}/><span>Quitar</span></button></div>)}<div className="pending-edit-actions"><b>Total: {currency(p.total)}</b><button className="text-link danger-link" onClick={() => cancelPendingOrder(p)}>Cancelar pedido completo</button></div></div>}<div className="order-foot"><small>{p.estado === 'pendiente_pago' ? 'Completa el pago para iniciar preparación' : `Estimado ${p.tiempoEstimadoMinutos || 15} min · espere por favor`}</small>{p.estado === 'pendiente_pago' && p.estadoPago !== 'pagado' && <button className="text-link" onClick={() => { setPrepayPedidoIds([p._id]); setPagoOpen(true); }}>Pagar y enviar</button>}</div></div>)}{carrito.length ? <><h3 className="cart-subheading">Adicionales por enviar</h3><div className="cart-list">{carrito.map(i => <div className="cart-row" key={i.key}><div className="cart-dish"><b>{i.nombre}</b><small>{i.extras.join(' · ') || 'Preparado con cariño'}{i.nota && ` · ${i.nota}`}</small></div><div className="qty"><button type="button" onClick={() => changeQty(i.key, -1)} aria-label={`Disminuir cantidad de ${i.nombre}`} title="Disminuir cantidad"><Minus size={14}/></button><span aria-label={`Cantidad: ${i.cantidad}`}>{i.cantidad}</span><button type="button" onClick={() => changeQty(i.key, 1)} aria-label={`Aumentar cantidad de ${i.nombre}`} title="Aumentar cantidad"><Plus size={14}/></button></div><b>{currency(i.precio * i.cantidad)}</b><button type="button" className="cart-remove" onClick={() => changeQty(i.key, -i.cantidad)} aria-label={`Quitar ${i.nombre} del pedido`} title={`Quitar ${i.nombre}`}><X size={15}/><span>Quitar</span></button></div>)}</div><div className="cart-total"><span>Subtotal adicional</span><b>{currency(subtotalCarrito)}</b></div><button className="primary-btn wide" onClick={sendOrder}>Pedir adicional · {currency(subtotalCarrito)} <ArrowRight size={17}/></button></> : <div className="more-order"><p>{pedidosClienteActivos.length ? '¿Te provoca algo más?' : 'Todavía no hay pedidos en esta mesa.'}</p><button className="secondary-btn" onClick={() => setTab('carta')}>Pedir algo más <ArrowRight size={15}/></button></div>}</section>}
-      {tab === 'cocina' && <section className="content-panel"><div className="section-heading"><div><div className="eyebrow">VISTA DEL PERSONAL</div><h2>Cocina y barra</h2><p>Pedidos en preparación y alertas de platos listos.</p></div><button className="text-link" onClick={loadKitchenOrders}>Actualizar <ArrowRight size={15}/></button></div><div className="order-list">{pedidosCocinaActivos.map(p => <div className="order-card" key={p._id}><div className="order-top"><b>Mesa {p.numeroMesa} · #{p._id.slice(-5)}</b><span className={`status status-${p.estado}`}>{p.estado.replace('_', ' ')}</span></div><p>{p.items.map(i => `${i.cantidad} × ${i.nombre}${i.nota ? ` (${i.nota})` : ''}`).join(' · ')}</p><div className="order-foot"><small>⏱ {p.tiempoEstimadoMinutos || 15} min · {new Date(p.fecha).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}</small><select value={p.estado} onChange={e => setOrderStatus(p._id, e.target.value)} aria-label="Actualizar estado del pedido">{[['recibido','Recibido'],['en_preparacion','En preparación'],['listo','Listo'],['entregado','Entregado']].map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select></div></div>)}{!pedidosCocinaActivos.length && <EmptyPanel title="Sin pedidos en curso" text="Los pedidos pagados aparecerán aquí automáticamente." action="Actualizar" onClick={loadKitchenOrders}/>}</div></section>}
+      {tab === 'cocina' && staffSession && <section className="content-panel"><div className="section-heading"><div><div className="eyebrow">VISTA DEL PERSONAL · {staffSession.displayName}</div><h2>Cocina y barra</h2><p>Pedidos en preparación y alertas de platos listos.</p></div><button className="text-link" onClick={loadKitchenOrders}>Actualizar <ArrowRight size={15}/></button></div><div className="order-list">{pedidosCocinaActivos.map(p => <div className="order-card" key={p._id}><div className="order-top"><b>Mesa {p.numeroMesa} · #{p._id.slice(-5)}</b><span className={`status status-${p.estado}`}>{p.estado.replace('_', ' ')}</span></div><p>{p.items.map(i => `${i.cantidad} × ${i.nombre}${i.nota ? ` (${i.nota})` : ''}`).join(' · ')}</p><div className="order-foot"><small>⏱ {p.tiempoEstimadoMinutos || 15} min · {new Date(p.fecha).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}</small>{['admin', 'manager', 'waiter', 'kitchen'].includes(staffSession.role) && <select value={p.estado} onChange={e => setOrderStatus(p._id, e.target.value)} aria-label="Actualizar estado del pedido">{[['recibido','Recibido'],['en_preparacion','En preparación'],['listo','Listo'],['entregado','Entregado']].map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select>}</div></div>)}{!pedidosCocinaActivos.length && <EmptyPanel title="Sin pedidos en curso" text="Los pedidos pagados aparecerán aquí automáticamente." action="Actualizar" onClick={loadKitchenOrders}/>}</div></section>}
       {tab === 'mesas' && <section className="content-panel tables-panel"><div className="section-heading"><div><div className="eyebrow">LISTOS PARA ESCANEAR</div><h2>Mesas y QR</h2><p>Un enlace y un código único para cada mesa.</p></div><button className="primary-btn" onClick={printTables}><Printer size={16}/> Imprimir hoja</button></div><div className="qr-toolbar"><label>Número de mesas<input type="number" min="1" max="12" value={numeroMesas} onChange={e => setNumeroMesas(Math.max(1, Math.min(12, Number(e.target.value) || 1)))}/></label><label>URL de tu web o red local<input value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://tu-restaurante.com"/></label></div><div className="qr-grid">{Array.from({ length: numeroMesas }, (_, idx) => { const n = idx + 1; const url = `${baseUrl.replace(/\/$/, '')}/?mesa=${n}`; return <article className="qr-card" key={n} ref={el => { qrRefs.current[n] = el; }}><Logo compact/><div className="qr-code"><QRCodeCanvas value={url} size={136} level="H" includeMargin fgColor="#342719" bgColor="#fffdf7"/></div><strong>Mesa {n}</strong><small>Escanea y pide aquí</small><code>?mesa={n}</code><button className="secondary-btn" onClick={() => downloadQr(n)}><Download size={14}/> Descargar PNG</button></article>; })}</div></section>}
+      {tab === 'admin' && staffSession && <section className="content-panel staff-panel"><StaffPanel session={staffSession} dishes={adminPlatos} orders={staffOrders} activity={staffActivity} receipts={staffReceipts} menuLoading={adminLoading} activityLoading={staffActivityLoading} canManageMenu={['admin', 'manager'].includes(staffSession.role)} onRefreshMenu={() => loadAdminMenu()} onRefreshActivity={() => loadStaffActivity()} onSaveDish={saveAdminDish} onDeleteDish={deleteAdminDish} onToggleDish={toggleAdminDish} onSetOrderStatus={setOrderStatus} onLogout={logoutStaff}/></section>}
     </main>
-    <footer><a className="brand footer-brand" href="#inicio"><Logo compact/></a><span>Cerveza fría, cocina para compartir. <span className="footer-dot">✳</span></span><span>¿Necesitas algo? <b>Levanta la mano</b></span></footer>
+    <footer><a className="brand footer-brand" href="#inicio"><Logo compact/></a><span>Cerveza fría, cocina para compartir. <span className="footer-dot">✳</span></span><span>¿Necesitas algo? <b>Levanta la mano</b></span><button className="admin-entry" onClick={() => { if (staffSession) { setTab('admin'); loadStaffActivity(); } else { setAdminError(''); setAdminLoginOpen(true); } }}>{staffSession ? `Personal · ${staffSession.displayName}` : 'Acceso personal'}</button></footer>
     {totalItems > 0 && tab !== 'pedido' && <button className="mobile-cart" onClick={() => setTab('pedido')}><span><ShoppingBag size={18}/> Tu pedido <b>{totalItems}</b></span><b>{currency(subtotalCarrito)} <ArrowRight size={15}/></b></button>}
     <button className="assistant-fab" onClick={() => setChatOpen(true)}><Sparkles size={18}/><span>Asistente IA</span></button>
+    {adminLoginOpen && <div className="overlay" onMouseDown={e => e.target === e.currentTarget && setAdminLoginOpen(false)}><form className="admin-login-modal" onSubmit={loginAdmin}><button type="button" className="close-btn" onClick={() => setAdminLoginOpen(false)} aria-label="Cerrar"><X size={20}/></button><div className="eyebrow">ACCESO RESTRINGIDO</div><h2>Personal Beer &amp; Creer</h2><p>Ingresa el PIN asignado por el administrador. Este acceso es solo para trabajadores.</p><label className="field-label">PIN de personal<input type="password" autoComplete="current-password" value={adminPinDraft} onChange={e => setAdminPinDraft(e.target.value)} required autoFocus/></label>{adminError && <p className="admin-error">{adminError}</p>}<button className="primary-btn wide" type="submit">Ingresar</button></form></div>}
     {seleccionado && <div className="overlay" onMouseDown={e => e.target === e.currentTarget && setSeleccionado(null)}><DishModal dish={seleccionado} mesa={mesa} extras={extras} setExtras={setExtras} nota={nota} setNota={setNota} onClose={() => setSeleccionado(null)} onAdd={() => addItem(seleccionado, { extras, nota })}/></div>}
     {chatOpen && <div className="chat-window"><div className="chat-head"><span className="ai-avatar"><Sparkles size={16}/></span><div><b>Tu anfitrión de sabores</b><small>Asistente de Beer &amp; Creer</small></div><button onClick={() => setChatOpen(false)} aria-label="Cerrar"><X size={18}/></button></div><div className="chat-body">{!chat.length && <div className="welcome-ai"><span>✳</span><h3>¿Qué se te antoja?</h3><p>Cuéntame tus gustos, presupuesto, tiempo o para cuántas personas y lo comparo con toda nuestra carta.</p><div>{['Algo fresco y ligero', 'Piqueos para compartir', 'Una cerveza con algo crocante'].map(x => <button key={x} onClick={() => setPregunta(x)}>{x} <ArrowRight size={13}/></button>)}</div></div>}{chat.map((m, i) => <div className={`chat-message ${m.role}`} key={i}><p>{m.text}</p>{m.picks?.map(p => <div className="ai-pick" key={p._id}><img src={p.imagen || imgFallback}/><div><b>{p.nombre}</b><small>{p.descripcion}</small><strong>{currency(p.precio)}</strong></div><button onClick={() => addItem(p)} aria-label={`Agregar ${p.nombre}`}><Plus size={16}/></button></div>)}</div>)}{pensando && <div className="typing"><i/><i/><i/></div>}</div><form className="chat-input" onSubmit={askAssistant}><input placeholder="Cuéntame qué te provoca..." value={pregunta} onChange={e => setPregunta(e.target.value)}/><button disabled={!pregunta.trim() || pensando} aria-label="Enviar"><Send size={17}/></button></form></div>}
     {pagoOpen && <div className="overlay" onMouseDown={e => e.target === e.currentTarget && setPagoOpen(false)}><div className="account-modal payment-modal"><button className="close-btn" onClick={() => setPagoOpen(false)} aria-label="Cerrar"><X size={20}/></button><div className="eyebrow">MESA {mesa} · BEER &amp; CREER</div><h2>Cuenta y pago</h2><div className="bill-orders">{pedidosPendientes.map(p => <div className="bill-order" key={p._id}><small>Pedido #{p._id.slice(-5)}</small>{p.items.map((i, n) => <div key={n}><span>{i.cantidad} × {i.nombre}</span><span>{currency(i.precio * i.cantidad)}</span></div>)}</div>)}</div>{!pedidosPendientes.length && <p className="payment-empty">No hay consumos pendientes para la mesa {mesa}.</p>}<div className="bill-math"><span>Subtotal <b>{currency(subtotal)}</b></span><span>IGV (18%) <b>{currency(igv)}</b></span><span className="tip-math">Propina {propinaPct}% <b>{currency(propina)}</b></span><strong>Total <b>{currency(totalPagar)}</b></strong></div>
@@ -171,7 +241,73 @@ function App() {
   </div>;
 }
 
-function DishCard({ dish, onClick }) { return <button className="dish-card" onClick={onClick}><div className="dish-image"><img src={dish.imagen || imgFallback} loading="lazy" onError={e => { e.currentTarget.src = imgFallback; }}/><div className="dish-tags">{(dish.etiquetas || []).slice(0, 1).map(t => <span key={t} className={t === 'Picante' ? 'tag spicy' : t === 'Vegetariano' ? 'tag veggie' : 'tag'}>{t === 'Picante' ? <Flame size={11}/> : t === 'Vegetariano' ? <Leaf size={11}/> : <Sparkles size={11}/>} {t}</span>)}</div><span className="dish-add"><Plus size={17}/></span></div><div className="dish-info"><span className="dish-category">{dish.categoria}</span><h3>{dish.nombre}</h3><p>{dish.descripcion}</p><div className="dish-bottom"><b>{currency(dish.precio)}</b><span><Clock3 size={13}/> {dish.tiempoPreparacion} min</span></div></div></button>; }
+function StaffPanel({ session, dishes, orders, activity, receipts, menuLoading, activityLoading, canManageMenu, onRefreshMenu, onRefreshActivity, onSaveDish, onDeleteDish, onToggleDish, onSetOrderStatus, onLogout }) {
+  const [section, setSection] = useState('flujo');
+  const roleName = { admin: 'Administrador', manager: 'Gerencia', waiter: 'Mozo', kitchen: 'Cocina / barra', cashier: 'Caja' }[session.role] || 'Personal';
+  return <div className="admin-panel staff-panel-inner">
+    <div className="staff-header"><div><div className="eyebrow">ACCESO INTERNO · {roleName.toUpperCase()}</div><h2>Panel del personal</h2><p>Sesión de {session.displayName}. Información operativa de mesas, pedidos y comprobantes.</p></div><button type="button" className="admin-logout" onClick={onLogout}>Cerrar sesión</button></div>
+    <div className="staff-section-tabs"><button className={section === 'flujo' ? 'active' : ''} onClick={() => { setSection('flujo'); onRefreshActivity(); }}>Pedidos y actividad</button>{canManageMenu && <button className={section === 'menu' ? 'active' : ''} onClick={() => { setSection('menu'); onRefreshMenu(); }}>Carta y menú del día</button>}</div>
+    {section === 'menu' && canManageMenu ? <AdminPanel dishes={dishes} loading={menuLoading} onRefresh={onRefreshMenu} onSave={onSaveDish} onDelete={onDeleteDish} onToggle={onToggleDish}/> : <StaffActivityPanel orders={orders} activity={activity} receipts={receipts} loading={activityLoading} session={session} onRefresh={onRefreshActivity} onSetOrderStatus={onSetOrderStatus}/>}
+  </div>;
+}
+
+function StaffActivityPanel({ orders, activity, receipts, loading, session, onRefresh, onSetOrderStatus }) {
+  const statusLabels = { pendiente_pago: 'Pendiente de pago', recibido: 'Recibido', en_preparacion: 'En preparación', listo: 'Listo', entregado: 'Entregado' };
+  const actionLabels = { pedido_creado: 'Pedido enviado por cliente', pedido_modificado: 'Pedido modificado por cliente', pedido_cancelado: 'Pedido cancelado por cliente', estado_en_preparacion: 'Enviado a preparación', estado_listo: 'Pedido listo', estado_entregado: 'Pedido entregado' };
+  const canChange = ['admin', 'manager', 'waiter', 'kitchen'].includes(session.role);
+  const money = value => currency(value);
+  return <div className="staff-flow"><div className="staff-flow-heading"><div><h3>Supervisión de servicio</h3><p>Pedidos, movimientos registrados y comprobantes recientes.</p></div><button className="secondary-btn" type="button" onClick={onRefresh}>Actualizar / Refrescar</button></div>
+    {loading ? <div className="admin-loading">Actualizando información del servicio…</div> : <>
+      <section className="staff-data-section"><div className="staff-data-title"><h4>Pedidos ({orders.length})</h4></div>{orders.length ? <div className="staff-order-list">{orders.map(order => <article className="staff-order-card" key={order._id}><div className="staff-order-top"><div><b>Mesa {order.numeroMesa} · Pedido #{String(order._id).slice(-6)}</b><code>{order._id}</code></div><span className={`status status-${order.estado}`}>{statusLabels[order.estado] || order.estado || 'Sin estado'}</span></div><p className="staff-order-items">{(order.items || []).length ? order.items.map((item, index) => <span key={`${item.platoId || item.nombre}-${index}`}>{item.cantidad} × {item.nombre}{item.nota ? ` · ${item.nota}` : ''}</span>) : 'Sin detalle de platos'}</p><div className="staff-order-meta"><span>Total: <b>{money(order.total)}</b></span><span>Cobro: <b>{order.estadoPago || 'Pendiente'}</b></span><span>Preparación: <b>{order.tiempoEstimadoMinutos || '—'} min</b></span><span>Comprobante: <b>{order.comprobanteId ? String(order.comprobanteId).slice(-8) : '—'}</b></span>{order.fecha && <span>{new Date(order.fecha).toLocaleString('es-PE')}</span>}</div>{canChange && order.estadoPago === 'pagado' && ['recibido','en_preparacion','listo'].includes(order.estado) && <label className="staff-state-control">Estado de atención<select value={order.estado} onChange={async e => { const updated = await onSetOrderStatus(order._id, e.target.value); if (updated) await onRefresh(); }}><option value="recibido">Recibido</option><option value="en_preparacion">En preparación</option><option value="listo">Listo</option><option value="entregado">Entregado</option></select></label>}</article>)}</div> : <div className="staff-empty">No hay pedidos para mostrar.</div>}</section>
+      <section className="staff-data-section"><div className="staff-data-title"><h4>Acciones de clientes y servicio ({activity.length})</h4></div>{activity.length ? <div className="staff-activity-list">{activity.map((entry, index) => <article className="staff-activity-row" key={entry._id || `${entry.pedidoId}-${entry.fecha}-${index}`}><span className="staff-activity-mark">✳</span><div><b>{actionLabels[entry.accion] || entry.accion || 'Actividad registrada'}</b><p>Mesa {entry.numeroMesa ?? '—'} · Pedido #{String(entry.pedidoId || '').slice(-6) || '—'} · {entry.actor === 'cliente' ? 'Cliente' : `${entry.actor || 'Personal'}${entry.rol ? ` · ${entry.rol}` : ''}`}</p>{entry.items?.length > 0 && <small>{entry.items.map(item => `${item.cantidad} × ${item.nombre}`).join(' · ')}</small>}</div><time>{entry.fecha ? new Date(entry.fecha).toLocaleString('es-PE') : '—'}</time></article>)}</div> : <div className="staff-empty">Aún no hay acciones registradas.</div>}</section>
+      <section className="staff-data-section"><div className="staff-data-title"><h4>Comprobantes ({receipts.length})</h4></div>{receipts.length ? <div className="staff-receipt-list">{receipts.map(receipt => <article className="staff-receipt-row" key={receipt._id}><div><b>{receipt.serie || `Comprobante ${String(receipt._id).slice(-6)}`}</b><small>Mesa {receipt.numeroMesa} · {(receipt.tipoDocumento || 'boleta').toUpperCase()} · {receipt.metodoPago || '—'} · {receipt.fecha ? new Date(receipt.fecha).toLocaleString('es-PE') : '—'}</small><small>{(receipt.items || []).map(item => `${item.cantidad} × ${item.nombre}`).join(' · ') || 'Sin detalle'}</small></div><strong>{money(receipt.total)}</strong></article>)}</div> : <div className="staff-empty">Todavía no hay comprobantes emitidos.</div>}</section>
+    </>}
+  </div>;
+}
+
+function AdminPanel({ dishes, loading, onRefresh, onSave, onDelete, onToggle }) {
+  const blank = () => ({ nombre: '', descripcion: '', categoria: 'Cervezas', precio: '', imagen: '', ingredientes: '', etiquetas: '', tiempoPreparacion: 15, opciones: [], esMenuDelDia: false, disponible: true });
+  const [form, setForm] = useState(blank);
+  const [editingId, setEditingId] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const edit = dish => {
+    setEditingId(dish._id);
+    setForm({ nombre: dish.nombre || '', descripcion: dish.descripcion || '', categoria: dish.categoria || 'Cervezas', precio: dish.precio ?? '', imagen: dish.imagen || '', ingredientes: (dish.ingredientes || []).join(', '), etiquetas: (dish.etiquetas || []).join(', '), tiempoPreparacion: dish.tiempoPreparacion || 15, opciones: dish.opciones || [], esMenuDelDia: Boolean(dish.esMenuDelDia), disponible: dish.disponible !== false });
+    setError('');
+    document.querySelector('.admin-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  const submit = async e => {
+    e.preventDefault(); setSaving(true); setError('');
+    try {
+      await onSave({ ...form, precio: Number(form.precio), tiempoPreparacion: Number(form.tiempoPreparacion) }, editingId || null);
+      setForm(blank()); setEditingId('');
+    } catch (saveError) { setError(saveError.message); }
+    finally { setSaving(false); }
+  };
+  const remove = async dish => {
+    if (!window.confirm(`¿Eliminar ${dish.nombre} de la carta?`)) return;
+    try { await onDelete(dish._id); if (editingId === dish._id) { setForm(blank()); setEditingId(''); } }
+    catch (removeError) { setError(removeError.message); }
+  };
+  const toggle = async (dish, field) => {
+    try { await onToggle(dish, field); }
+    catch (toggleError) { setError(toggleError.message); }
+  };
+  const update = (field, value) => setForm(current => ({ ...current, [field]: value }));
+  return <>
+    <div className="section-heading admin-heading"><div><div className="eyebrow">GESTIÓN DE CARTA</div><h2>Menú del día y platos</h2><p>Administra productos, disponibilidad y destacados del día.</p></div><div className="admin-heading-actions"><button type="button" className="secondary-btn" onClick={onRefresh}>Actualizar lista</button></div></div>
+    <form className="admin-form" onSubmit={submit}><div className="admin-form-title"><h3>{editingId ? 'Editar plato' : 'Agregar plato'}</h3>{editingId && <button type="button" className="text-link" onClick={() => { setForm(blank()); setEditingId(''); }}>Cancelar edición</button>}</div>
+      <div className="admin-form-grid"><label className="field-label">Nombre<input required value={form.nombre} onChange={e => update('nombre', e.target.value)} maxLength="100"/></label><label className="field-label">Categoría<select value={form.categoria} onChange={e => update('categoria', e.target.value)}>{adminCategories.map(category => <option key={category}>{category}</option>)}</select></label><label className="field-label">Precio (S/)<input required type="number" min="0.01" step="0.01" value={form.precio} onChange={e => update('precio', e.target.value)}/></label><label className="field-label">Preparación (min)<input type="number" min="1" max="240" value={form.tiempoPreparacion} onChange={e => update('tiempoPreparacion', e.target.value)}/></label><label className="field-label admin-full">Descripción<textarea required rows="2" value={form.descripcion} onChange={e => update('descripcion', e.target.value)} maxLength="600"/></label><label className="field-label admin-full">URL de imagen<input type="url" value={form.imagen} onChange={e => update('imagen', e.target.value)} placeholder="https://..."/></label><label className="field-label">Ingredientes<input value={form.ingredientes} onChange={e => update('ingredientes', e.target.value)} placeholder="Separados por coma"/></label><label className="field-label">Etiquetas<input value={form.etiquetas} onChange={e => update('etiquetas', e.target.value)} placeholder="Recomendado, Picante"/></label></div>
+      <div className="admin-checks"><label><input type="checkbox" checked={form.esMenuDelDia} onChange={e => update('esMenuDelDia', e.target.checked)}/> Menú del día</label><label><input type="checkbox" checked={form.disponible} onChange={e => update('disponible', e.target.checked)}/> Disponible para clientes</label></div>
+      {error && <p className="admin-error">{error}</p>}<button className="primary-btn" disabled={saving}>{saving ? 'Guardando…' : editingId ? 'Guardar cambios' : 'Crear plato'} <Plus size={16}/></button>
+    </form>
+    <div className="admin-list-heading"><h3>Platos ({dishes.length})</h3></div>
+    {loading ? <div className="admin-loading">Cargando carta…</div> : <div className="admin-dish-list">{dishes.map(dish => <article className={`admin-dish-row ${dish.disponible === false ? 'is-unavailable' : ''}`} key={dish._id}><img src={dish.imagen || imgFallback} onError={e => { e.currentTarget.src = imgFallback; }}/><div className="admin-dish-info"><small>{dish.categoria}</small><b>{dish.nombre}</b><span>{currency(dish.precio)} · {dish.tiempoPreparacion || 15} min</span><div className="admin-badges">{dish.esMenuDelDia && <i>Menú del día</i>}{dish.disponible === false && <i className="unavailable-badge">No disponible</i>}</div></div><div className="admin-row-actions"><label><input type="checkbox" checked={Boolean(dish.esMenuDelDia)} onChange={() => toggle(dish, 'esMenuDelDia')}/> Menú del día</label><label><input type="checkbox" checked={dish.disponible !== false} onChange={() => toggle(dish, 'disponible')}/> Disponible</label><button type="button" className="secondary-btn" onClick={() => edit(dish)}>Editar</button><button type="button" className="admin-delete" onClick={() => remove(dish)}>Eliminar</button></div></article>)}{!dishes.length && <EmptyPanel title="No hay platos" text="Agrega el primer producto con el formulario."/>}</div>}
+  </>;
+}
+
+function DishCard({ dish, onClick }) { return <button className="dish-card" onClick={onClick}><div className="dish-image"><img src={dish.imagen || imgFallback} loading="lazy" onError={e => { e.currentTarget.src = imgFallback; }}/><div className="dish-tags">{(dish.etiquetas || []).slice(0, 1).map(t => <span key={t} className={t === 'Picante' ? 'tag spicy' : t === 'Vegetariano' ? 'tag veggie' : 'tag'}>{t === 'Picante' ? <Flame size={11}/> : t === 'Vegetariano' ? <Leaf size={11}/> : <Sparkles size={11}/>} {t}</span>)}{dish.esMenuDelDia && <span className="tag menu-day-tag">Menú del día</span>}</div><span className="dish-add"><Plus size={17}/></span></div><div className="dish-info"><span className="dish-category">{dish.categoria}</span><h3>{dish.nombre}</h3><p>{dish.descripcion}</p><div className="dish-bottom"><b>{currency(dish.precio)}</b><span><Clock3 size={13}/> {dish.tiempoPreparacion} min</span></div></div></button>; }
 function EmptyState({ title, text }) { return <div className="empty-state"><span>☕</span><h3>{title}</h3><p>{text}</p></div>; }
 function EmptyPanel({ title, text, action, onClick }) { return <div className="empty-state"><span>✳</span><h3>{title}</h3><p>{text}</p><button className="secondary-btn" onClick={onClick}>{action} <ArrowRight size={15}/></button></div>; }
 function DishModal({ dish, mesa, extras, setExtras, nota, setNota, onClose, onAdd }) {
