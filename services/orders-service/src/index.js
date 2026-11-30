@@ -17,6 +17,43 @@ const cobroAlEnviar = () => process.env.COBRO_AL_ENVIAR !== 'false';
 app.get('/api/configuracion', (_req, res) => res.json({ cobroAlEnviar: cobroAlEnviar() }));
 const recordActivity = activity => PedidoActividad.create(activity).catch(error => console.error('No se pudo registrar actividad del pedido:', error.message));
 const activitySnapshot = pedido => ({ pedidoId: String(pedido._id), numeroMesa: pedido.numeroMesa, items: (pedido.items || []).map(item => ({ nombre: item.nombre, cantidad: item.cantidad })), total: pedido.total, estado: pedido.estado, estadoPago: pedido.estadoPago });
+const quantityMap = items => {
+  const quantities = new Map();
+  for (const item of items || []) {
+    const id = String(item.platoId);
+    quantities.set(id, (quantities.get(id) || 0) + Number(item.cantidad || 0));
+  }
+  return quantities;
+};
+const stockError = (dish, requested) => {
+  if (!dish || dish.disponible === false) return Object.assign(new Error('El plato solicitado ya no está disponible.'), { status: 400 });
+  return Object.assign(new Error(`Stock insuficiente para "${dish.nombre}". Quedan ${Math.max(0, Number(dish.stock || 0))} unidad(es) y solicitaste ${requested}.`), { status: 409 });
+};
+async function adjustStock(previousItems, nextItems) {
+  const previous = quantityMap(previousItems);
+  const next = quantityMap(nextItems);
+  const ids = new Set([...previous.keys(), ...next.keys()]);
+  const changes = [];
+  try {
+    for (const id of ids) {
+      const delta = (previous.get(id) || 0) - (next.get(id) || 0);
+      if (!delta) continue;
+      let dish;
+      if (delta > 0) {
+        dish = await Plato.findOneAndUpdate({ _id: id }, { $inc: { stock: delta } }, { new: true });
+      } else {
+        const requested = -delta;
+        dish = await Plato.findOneAndUpdate({ _id: id, disponible: true, stock: { $gte: requested } }, { $inc: { stock: -requested } }, { new: true });
+        if (!dish) dish = await Plato.findById(id).select('nombre stock disponible');
+        if (!dish || dish.disponible === false || Number(dish.stock || 0) < requested) throw stockError(dish, requested);
+      }
+      changes.push({ id, delta });
+    }
+  } catch (error) {
+    await Promise.all(changes.map(change => Plato.updateOne({ _id: change.id }, { $inc: { stock: -change.delta } })));
+    throw error;
+  }
+}
 async function priceAndPrepare(items) {
   if (!Array.isArray(items) || !items.length || items.length > 30) throw Object.assign(new Error('El pedido debe incluir entre 1 y 30 platos.'), { status: 400 });
   const normalized = items.map(i => {
@@ -39,7 +76,14 @@ app.post('/api/pedidos', async (req, res, next) => {
     if (await CuentaCerrada.exists({ numeroMesa: mesa })) return res.status(409).json({ error: 'La cuenta de esta mesa ya fue cerrada. Solicita al personal que abra una nueva cuenta.' });
     const { cooked, total, estimated } = await priceAndPrepare(items);
     const pendingPayment = cobroAlEnviar();
-    const pedido = await Pedido.create({ numeroMesa: mesa, items: cooked, tiempoEstimadoMinutos: estimated, estado: pendingPayment ? 'pendiente_pago' : 'en_preparacion', estadoPago: 'pendiente', total });
+    await adjustStock([], cooked);
+    let pedido;
+    try {
+      pedido = await Pedido.create({ numeroMesa: mesa, items: cooked, stockReservado: true, tiempoEstimadoMinutos: estimated, estado: pendingPayment ? 'pendiente_pago' : 'en_preparacion', estadoPago: 'pendiente', total });
+    } catch (error) {
+      await adjustStock(cooked, []);
+      throw error;
+    }
     void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_creado', actor: 'cliente' });
     res.status(201).json(pedido);
   } catch (error) { next(error); }
@@ -50,8 +94,16 @@ app.patch('/api/pedidos/:id', async (req, res, next) => {
     if (!pedido) return res.status(404).json({ error: 'Pedido no encontrado.' });
     if (pedido.estadoPago === 'pagado' || pedido.estado !== 'pendiente_pago') return res.status(409).json({ error: 'Solo puedes editar un pedido pendiente de pago y aún no enviado a cocina.' });
     const { cooked, total, estimated } = await priceAndPrepare(req.body.items);
-    pedido.items = cooked; pedido.total = total; pedido.tiempoEstimadoMinutos = estimated;
-    await pedido.save(); void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_modificado', actor: 'cliente' }); res.json(pedido);
+    const previousItems = pedido.stockReservado ? pedido.items.map(item => item.toObject ? item.toObject() : item) : [];
+    await adjustStock(previousItems, cooked);
+    pedido.items = cooked; pedido.stockReservado = true; pedido.total = total; pedido.tiempoEstimadoMinutos = estimated;
+    try {
+      await pedido.save();
+    } catch (error) {
+      await adjustStock(cooked, previousItems);
+      throw error;
+    }
+    void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_modificado', actor: 'cliente' }); res.json(pedido);
   } catch (error) { next(error); }
 });
 app.delete('/api/pedidos/:id', async (req, res, next) => {
@@ -59,7 +111,10 @@ app.delete('/api/pedidos/:id', async (req, res, next) => {
     const pedido = await Pedido.findById(req.params.id);
     if (!pedido) return res.status(404).json({ error: 'Pedido no encontrado.' });
     if (pedido.estadoPago === 'pagado' || pedido.estado !== 'pendiente_pago') return res.status(409).json({ error: 'Solo puedes cancelar un pedido pendiente de pago y aún no enviado a cocina.' });
-    await pedido.deleteOne(); void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_cancelado', actor: 'cliente' }); res.json({ ok: true, id: req.params.id });
+    const previousItems = pedido.stockReservado ? pedido.items.map(item => item.toObject ? item.toObject() : item) : [];
+    await pedido.deleteOne();
+    await adjustStock(previousItems, []);
+    void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_cancelado', actor: 'cliente' }); res.json({ ok: true, id: req.params.id });
   } catch (error) { next(error); }
 });
 const listOrders = async (req, res, next) => {
@@ -100,5 +155,6 @@ app.patch('/api/pedidos/:id/estado', requireStaff('admin', 'manager', 'waiter', 
 app.use((error, _req, res, _next) => { console.error(error); res.status(error.status || 500).json({ error: error.status ? error.message : 'Ocurrió un error en pedidos.' }); });
 
 await connectDatabase();
+await Plato.updateMany({ stock: { $exists: false } }, { $set: { stock: 10 } });
 const port = process.env.ORDERS_PORT || 4002;
 app.listen(port, () => console.log(`Orders en http://localhost:${port}`));

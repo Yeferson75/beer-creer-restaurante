@@ -7,6 +7,7 @@ const pedidoSchema = new mongoose.Schema({
   tiempoEstimadoMinutos: { type: Number, default: 15 },
   estado: { type: String, enum: ['pendiente_pago', 'recibido', 'en_preparacion', 'listo', 'entregado'], default: 'recibido' },
   estadoPago: { type: String, enum: ['pendiente', 'pagado'], default: 'pendiente' },
+  stockReservado: { type: Boolean, default: false },
   comprobanteId: mongoose.Schema.Types.ObjectId,
   fecha: { type: Date, default: Date.now }
 }, { timestamps: true });

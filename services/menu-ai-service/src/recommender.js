@@ -69,7 +69,7 @@ function isContinuationMessage(message) {
 
 function rankedForNeed(menu, query, need, avoidIds = new Set()) {
   const intent = parseIntent(query);
-  const allowed = need.categories.length ? menu.filter(p => need.categories.includes(p.categoria)) : menu;
+  const allowed = (need.categories.length ? menu.filter(p => need.categories.includes(p.categoria)) : menu).filter(p => Number(p.stock ?? 0) > 0);
   const pool = allowed;
   if (!pool.length) return [];
   const ranked = pool.map(p => {

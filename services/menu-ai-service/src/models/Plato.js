@@ -10,6 +10,7 @@ const platoSchema = new mongoose.Schema({
   imagen: String,
   etiquetas: [String],
   tiempoPreparacion: { type: Number, default: 15 },
+  stock: { type: Number, default: 10, min: 0, validate: { validator: Number.isInteger, message: 'El stock debe ser un entero.' } },
   opciones: [{ nombre: String, valores: [String] }],
   esMenuDelDia: { type: Boolean, default: false },
   disponible: { type: Boolean, default: true }

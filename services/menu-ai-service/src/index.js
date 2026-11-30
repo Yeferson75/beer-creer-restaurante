@@ -29,7 +29,7 @@ const matchStaffPin = pin => staffPinEntries.find(entry => {
 });
 const listField = value => Array.isArray(value) ? value.map(String).map(x => x.trim()).filter(Boolean) : typeof value === 'string' ? value.split(',').map(x => x.trim()).filter(Boolean) : [];
 const booleanField = value => value === true || value === 'true' || value === 1 || value === '1';
-const adminDishFields = ['nombre', 'descripcion', 'categoria', 'precio', 'imagen', 'ingredientes', 'etiquetas', 'tiempoPreparacion', 'opciones', 'esMenuDelDia', 'disponible'];
+const adminDishFields = ['nombre', 'descripcion', 'categoria', 'precio', 'imagen', 'ingredientes', 'etiquetas', 'tiempoPreparacion', 'stock', 'opciones', 'esMenuDelDia', 'disponible'];
 const pickDishFields = body => {
   const dish = {};
   for (const field of adminDishFields) if (body?.[field] !== undefined) dish[field] = body[field];
@@ -38,6 +38,7 @@ const pickDishFields = body => {
   if (dish.imagen !== undefined) dish.imagen = String(dish.imagen).trim();
   if (dish.precio !== undefined) dish.precio = Number(dish.precio);
   if (dish.tiempoPreparacion !== undefined) dish.tiempoPreparacion = Number(dish.tiempoPreparacion);
+  if (dish.stock !== undefined) dish.stock = Number(dish.stock);
   if (dish.ingredientes !== undefined) dish.ingredientes = listField(dish.ingredientes);
   if (dish.etiquetas !== undefined) dish.etiquetas = listField(dish.etiquetas);
   if (dish.esMenuDelDia !== undefined) dish.esMenuDelDia = booleanField(dish.esMenuDelDia);
@@ -97,7 +98,7 @@ app.post('/api/asistente', async (req, res) => {
         recommendedIds: Array.isArray(item.recommendedIds) ? item.recommendedIds.map(String).slice(0, 8) : []
       })).filter(item => item.text)
       : [];
-    const catalog = await Plato.find({ disponible: { $ne: false } }).sort({ categoria: 1, nombre: 1 });
+    const catalog = await Plato.find({ disponible: { $ne: false }, stock: { $gt: 0 } }).sort({ categoria: 1, nombre: 1 });
     const uniqueCatalog = [...new Map(catalog.filter(item => item.nombre).map(item => [
       String(item.nombre).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/\s+/g, ' '), item
     ])).values()];

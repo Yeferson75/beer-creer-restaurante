@@ -11,5 +11,7 @@ export async function seedInitialMenu() {
       { upsert: true }
     );
   }
+  // Los platos creados antes del control de stock no tienen este campo todavía.
+  await Plato.updateMany({ stock: { $exists: false } }, { $set: { stock: 10 } });
   console.log(`Seed Beer & Creer verificado: ${dishes.length} platos base.`);
 }
