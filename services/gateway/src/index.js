@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const app = express();
 const gatewayDir = path.dirname(fileURLToPath(import.meta.url));
-const clientDist = path.resolve(gatewayDir, '../../../cliente/dist');
+const clientDist = path.resolve(gatewayDir, '../../../client/dist');
 const configuredOrigins = [process.env.CLIENT_ORIGIN, ...(process.env.CLIENT_ORIGINS || '').split(',')]
   .map(value => value?.trim()).filter(Boolean);
 const isLocalNetworkOrigin = origin => {
