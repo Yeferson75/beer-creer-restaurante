@@ -1,6 +1,7 @@
 import '../../common/env.js';
 import express from 'express';
 import cors from 'cors';
+import fs from 'node:fs';
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 const app = express();
 const gatewayDir = path.dirname(fileURLToPath(import.meta.url));
 const clientDist = path.resolve(gatewayDir, '../../../client/dist');
+const indexHtml = path.join(clientDist, 'index.html');
+
 const configuredOrigins = [process.env.CLIENT_ORIGIN, ...(process.env.CLIENT_ORIGINS || '').split(',')]
   .map(value => value?.trim()).filter(Boolean);
 const isLocalNetworkOrigin = origin => {
@@ -31,17 +34,39 @@ const corsOptions = {
 };
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
+
 app.get('/health', (_req, res) => res.json({ ok: true, servicio: 'gateway' }));
-const proxy = (target, paths) => createProxyMiddleware({ target, changeOrigin: true, pathFilter: paths, on: { error: (err, _req, res) => { console.error('Gateway upstream error:', err.message); if (!res.headersSent) res.status(502).json({ error: 'El servicio solicitado no está disponible.' }); } } });
+
+const proxy = (target, paths) => createProxyMiddleware({
+  target,
+  changeOrigin: true,
+  pathFilter: paths,
+  on: {
+    error: (err, _req, res) => {
+      console.error('Gateway upstream error:', err.message);
+      if (!res.headersSent) res.status(502).json({ error: 'El servicio solicitado no está disponible.' });
+    }
+  }
+});
+
 app.use(proxy(process.env.MENU_AI_URL || 'http://localhost:4001', ['/api/platos', '/api/asistente']));
 app.use(proxy(process.env.ORDERS_URL || 'http://localhost:4002', ['/api/pedidos', '/api/configuracion']));
 app.use(proxy(process.env.BILLING_URL || 'http://localhost:4003', ['/api/pagos', '/api/comprobantes']));
+
 app.use(express.static(clientDist));
-app.get(/.*/, (req, res) => {
-  if (/^\/(?:assets|api)(?:\/|$)/.test(req.path)) return res.sendStatus(404);
-  res.sendFile(path.join(clientDist, 'index.html'), error => {
-    if (error && !res.headersSent) res.sendStatus(404);
+
+app.use((req, res, next) => {
+  if (req.method !== 'GET') return next();
+  if (req.path.startsWith('/assets/') || req.path.startsWith('/api/')) {
+    return res.status(404).end();
+  }
+  if (!fs.existsSync(indexHtml)) {
+    return res.status(404).send('Frontend build not found');
+  }
+  return res.sendFile(indexHtml, err => {
+    if (err && !res.headersSent) res.status(500).send('Error loading frontend');
   });
 });
+
 const port = process.env.PORT || 4000;
 app.listen(port, () => console.log(`API Gateway en http://localhost:${port}`));
