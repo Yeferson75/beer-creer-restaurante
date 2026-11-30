@@ -5,7 +5,6 @@ import mongoose from 'mongoose';
 import Pedido from './models/Pedido.js';
 import PedidoActividad from './models/PedidoActividad.js';
 import Plato from './models/Plato.js';
-import CuentaCerrada from './models/CuentaCerrada.js';
 import { connectDatabase } from '../../common/database.js';
 import { requireStaff } from '../../common/staff-auth.js';
 
@@ -14,7 +13,19 @@ app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 app.get('/health', (_req, res) => res.json({ ok: true, servicio: 'orders-service' }));
 const cobroAlEnviar = () => process.env.COBRO_AL_ENVIAR !== 'false';
+const totalMesas = () => Math.max(1, Math.min(100, Number(process.env.TOTAL_MESAS || 12)));
+const mesaOcupadaFilter = mesa => ({ numeroMesa: mesa, mesaLiberada: { $ne: true }, estadoPago: { $ne: 'pagado' }, estado: { $ne: 'entregado' } });
 app.get('/api/configuracion', (_req, res) => res.json({ cobroAlEnviar: cobroAlEnviar() }));
+app.get('/api/pedidos/mesas/status', async (_req, res, next) => {
+  try {
+    const occupied = new Set((await Pedido.distinct('numeroMesa', { mesaLiberada: { $ne: true }, estadoPago: { $ne: 'pagado' }, estado: { $ne: 'entregado' } })).map(Number));
+    const mesas = Array.from({ length: totalMesas() }, (_, index) => {
+      const numeroMesa = index + 1;
+      return { numeroMesa, ocupada: occupied.has(numeroMesa) };
+    });
+    return res.json({ mesas, ocupadas: mesas.filter(mesa => mesa.ocupada).map(mesa => mesa.numeroMesa), libres: mesas.filter(mesa => !mesa.ocupada).map(mesa => mesa.numeroMesa) });
+  } catch (error) { return next(error); }
+});
 const recordActivity = activity => PedidoActividad.create(activity).catch(error => console.error('No se pudo registrar actividad del pedido:', error.message));
 const activitySnapshot = pedido => ({ pedidoId: String(pedido._id), numeroMesa: pedido.numeroMesa, items: (pedido.items || []).map(item => ({ nombre: item.nombre, cantidad: item.cantidad })), total: pedido.total, estado: pedido.estado, estadoPago: pedido.estadoPago });
 const quantityMap = items => {
@@ -73,7 +84,7 @@ app.post('/api/pedidos', async (req, res, next) => {
     const { numeroMesa, items } = req.body;
     const mesa = Number(numeroMesa);
     if (!Number.isInteger(mesa) || mesa < 1 || mesa > 100 || !Array.isArray(items) || !items.length || items.length > 30) return res.status(400).json({ error: 'Indica una mesa entre 1 y 100 y hasta 30 platos.' });
-    if (await CuentaCerrada.exists({ numeroMesa: mesa })) return res.status(409).json({ error: 'La cuenta de esta mesa ya fue cerrada. Solicita al personal que abra una nueva cuenta.' });
+    if (await Pedido.exists(mesaOcupadaFilter(mesa))) return res.status(409).json({ error: 'Esta mesa se encuentra ocupada hasta que finalice su consumo actual.' });
     const { cooked, total, estimated } = await priceAndPrepare(items);
     const pendingPayment = cobroAlEnviar();
     await adjustStock([], cooked);
@@ -136,6 +147,14 @@ app.get('/api/pedidos/admin', requireStaff(), async (_req, res, next) => {
 app.get('/api/pedidos/admin/actividad', requireStaff(), async (_req, res, next) => {
   try { return res.json(await PedidoActividad.find({}).sort({ fecha: -1 }).limit(300).lean()); }
   catch (error) { return next(error); }
+});
+app.post('/api/pedidos/mesas/:mesa/liberar', requireStaff('admin', 'manager'), async (req, res, next) => {
+  try {
+    const mesa = Number(req.params.mesa);
+    if (!Number.isInteger(mesa) || mesa < 1 || mesa > totalMesas()) return res.status(400).json({ error: 'Mesa no válida.' });
+    const result = await Pedido.updateMany(mesaOcupadaFilter(mesa), { $set: { mesaLiberada: true, estado: 'entregado' } });
+    return res.json({ ok: true, numeroMesa: mesa, liberada: true, pedidosLiberados: result.modifiedCount });
+  } catch (error) { return next(error); }
 });
 app.patch('/api/pedidos/:id/estado', requireStaff('admin', 'manager', 'waiter', 'kitchen'), async (req, res, next) => {
   try {
