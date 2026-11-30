@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const app = express();
 const gatewayDir = path.dirname(fileURLToPath(import.meta.url));
-const clientDist = path.resolve(gatewayDir, '../../../client/dist');
+const clientDist = path.resolve(gatewayDir, '../../../cliente/dist');
 const configuredOrigins = [process.env.CLIENT_ORIGIN, ...(process.env.CLIENT_ORIGINS || '').split(',')]
   .map(value => value?.trim()).filter(Boolean);
 const isLocalNetworkOrigin = origin => {
@@ -37,6 +37,11 @@ app.use(proxy(process.env.MENU_AI_URL || 'http://localhost:4001', ['/api/platos'
 app.use(proxy(process.env.ORDERS_URL || 'http://localhost:4002', ['/api/pedidos', '/api/configuracion']));
 app.use(proxy(process.env.BILLING_URL || 'http://localhost:4003', ['/api/pagos', '/api/comprobantes']));
 app.use(express.static(clientDist));
-app.get(/.*/, (_req, res) => res.sendFile(path.join(clientDist, 'index.html')));
+app.get(/.*/, (req, res) => {
+  if (/^\/(?:assets|api)(?:\/|$)/.test(req.path)) return res.sendStatus(404);
+  res.sendFile(path.join(clientDist, 'index.html'), error => {
+    if (error && !res.headersSent) res.sendStatus(404);
+  });
+});
 const port = process.env.PORT || 4000;
 app.listen(port, () => console.log(`API Gateway en http://localhost:${port}`));
