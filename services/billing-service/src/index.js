@@ -52,5 +52,5 @@ app.get('/api/comprobantes', async (req, res, next) => {
 app.use((error, _req, res, _next) => { console.error(error); res.status(500).json({ error: 'Ocurrió un error en facturación.' }); });
 
 await connectDatabase();
-const port = process.env.PORT || process.env.BILLING_PORT || 4003;
+const port = process.env.BILLING_PORT || 4003;
 app.listen(port, () => console.log(`Billing en http://localhost:${port}`));

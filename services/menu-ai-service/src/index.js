@@ -57,5 +57,5 @@ app.use((error, req, res, _next) => {
 
 await connectDatabase();
 await seedInitialMenu();
-const port = process.env.PORT || process.env.MENU_AI_PORT || 4001;
+const port = process.env.MENU_PORT || 4001;
 app.listen(port, () => console.log(`Menu + AI en http://localhost:${port}`));

@@ -32,5 +32,5 @@ const proxy = (target, paths) => createProxyMiddleware({ target, changeOrigin: t
 app.use(proxy(process.env.MENU_AI_URL || 'http://localhost:4001', ['/api/platos', '/api/asistente']));
 app.use(proxy(process.env.ORDERS_URL || 'http://localhost:4002', ['/api/pedidos', '/api/configuracion']));
 app.use(proxy(process.env.BILLING_URL || 'http://localhost:4003', ['/api/pagos', '/api/comprobantes']));
-const port = process.env.PORT || process.env.GATEWAY_PORT || 4000;
+const port = process.env.PORT || 4000;
 app.listen(port, () => console.log(`API Gateway en http://localhost:${port}`));

@@ -82,5 +82,5 @@ app.patch('/api/pedidos/:id/estado', async (req, res, next) => {
 app.use((error, _req, res, _next) => { console.error(error); res.status(error.status || 500).json({ error: error.status ? error.message : 'Ocurrió un error en pedidos.' }); });
 
 await connectDatabase();
-const port = process.env.PORT || process.env.ORDERS_PORT || 4002;
+const port = process.env.ORDERS_PORT || 4002;
 app.listen(port, () => console.log(`Orders en http://localhost:${port}`));
