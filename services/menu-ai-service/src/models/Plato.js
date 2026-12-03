@@ -13,7 +13,8 @@ const platoSchema = new mongoose.Schema({
   stock: { type: Number, default: 10, min: 0, validate: { validator: Number.isInteger, message: 'El stock debe ser un entero.' } },
   opciones: [{ nombre: String, valores: [String] }],
   esMenuDelDia: { type: Boolean, default: false },
-  disponible: { type: Boolean, default: true }
+  disponible: { type: Boolean, default: true },
+  stock: { type: Number, min: 0, default: 0, validate: { validator: Number.isInteger, message: 'El stock debe ser un número entero.' } }
 }, { timestamps: true, autoIndex: false });
 
 platoSchema.index(

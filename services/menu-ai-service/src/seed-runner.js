@@ -7,7 +7,7 @@ export async function seedInitialMenu() {
     const { categoria, imagen, ...insertFields } = dish;
     await Plato.updateOne(
       { nombreNormalizado },
-      { $setOnInsert: { ...insertFields, nombreNormalizado }, $set: { categoria, imagen } },
+      { $setOnInsert: { ...insertFields, nombreNormalizado, stock: 40 }, $set: { categoria, imagen } },
       { upsert: true }
     );
   }

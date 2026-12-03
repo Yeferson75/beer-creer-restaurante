@@ -6,7 +6,7 @@ import { randomInt, timingSafeEqual } from 'node:crypto';
 import Plato from './models/Plato.js';
 import { seedInitialMenu } from './seed-runner.js';
 import { connectDatabase } from '../../common/database.js';
-import { recommend } from './recommender.js';
+import { greetingResponse, recommend } from './recommender.js';
 import { issueStaffSession, requireStaff, revokeStaffSession } from '../../common/staff-auth.js';
 
 const app = express();
@@ -29,7 +29,11 @@ const matchStaffPin = pin => staffPinEntries.find(entry => {
 });
 const listField = value => Array.isArray(value) ? value.map(String).map(x => x.trim()).filter(Boolean) : typeof value === 'string' ? value.split(',').map(x => x.trim()).filter(Boolean) : [];
 const booleanField = value => value === true || value === 'true' || value === 1 || value === '1';
-const adminDishFields = ['nombre', 'descripcion', 'categoria', 'precio', 'imagen', 'ingredientes', 'etiquetas', 'tiempoPreparacion', 'stock', 'opciones', 'esMenuDelDia', 'disponible'];
+const serializeDish = dish => {
+  const value = typeof dish?.toObject === 'function' ? dish.toObject() : dish;
+  return { ...value, stock: Number(value?.stock ?? 0) };
+};
+const adminDishFields = ['nombre', 'descripcion', 'categoria', 'precio', 'imagen', 'ingredientes', 'etiquetas', 'tiempoPreparacion', 'opciones', 'esMenuDelDia', 'disponible', 'stock'];
 const pickDishFields = body => {
   const dish = {};
   for (const field of adminDishFields) if (body?.[field] !== undefined) dish[field] = body[field];
@@ -38,12 +42,16 @@ const pickDishFields = body => {
   if (dish.imagen !== undefined) dish.imagen = String(dish.imagen).trim();
   if (dish.precio !== undefined) dish.precio = Number(dish.precio);
   if (dish.tiempoPreparacion !== undefined) dish.tiempoPreparacion = Number(dish.tiempoPreparacion);
-  if (dish.stock !== undefined) dish.stock = Number(dish.stock);
+  if (dish.stock !== undefined) dish.stock = Number(dish.stock ?? 0);
   if (dish.ingredientes !== undefined) dish.ingredientes = listField(dish.ingredientes);
   if (dish.etiquetas !== undefined) dish.etiquetas = listField(dish.etiquetas);
   if (dish.esMenuDelDia !== undefined) dish.esMenuDelDia = booleanField(dish.esMenuDelDia);
   if (dish.disponible !== undefined) dish.disponible = booleanField(dish.disponible);
   return dish;
+};
+const adminOnlyStock = (req, res, next) => {
+  if (req.staff?.role !== 'admin' && req.body?.stock !== undefined) return res.status(403).json({ error: 'Solo el administrador puede modificar el stock.' });
+  return next();
 };
 app.post('/api/platos/admin/login', (req, res) => {
   const staff = matchStaffPin(req.body?.pin);
@@ -57,27 +65,27 @@ app.post('/api/platos/admin/logout', requireStaff(), async (req, res) => {
   catch { return res.status(500).json({ error: 'No se pudo cerrar la sesión.' }); }
 });
 app.get('/api/platos/admin', requireStaff('admin', 'manager'), async (_req, res) => {
-  try { return res.json(await Plato.find({}).sort({ categoria: 1, nombre: 1 })); }
+  try { return res.json((await Plato.find({}).sort({ categoria: 1, nombre: 1 })).map(serializeDish)); }
   catch (error) { return res.status(500).json({ error: 'No se pudo cargar el menú administrativo.' }); }
 });
 app.get('/api/platos', async (req, res, next) => {
   try {
-    const filter = { disponible: true };
+    const filter = { disponible: { $ne: false } };
     if (req.query.categoria && req.query.categoria !== 'Todos') filter.categoria = req.query.categoria;
     if (req.query.q) filter.$or = [{ nombre: new RegExp(req.query.q, 'i') }, { descripcion: new RegExp(req.query.q, 'i') }, { ingredientes: new RegExp(req.query.q, 'i') }];
-    res.json(await Plato.find(filter).sort({ categoria: 1, nombre: 1 }));
+    res.json((await Plato.find(filter).sort({ categoria: 1, nombre: 1 })).map(serializeDish));
   } catch (error) { next(error); }
 });
-app.post('/api/platos', requireStaff('admin', 'manager'), async (req, res) => {
-  try { return res.status(201).json(await Plato.create(pickDishFields(req.body))); }
+app.post('/api/platos', requireStaff('admin', 'manager'), adminOnlyStock, async (req, res) => {
+  try { return res.status(201).json(serializeDish(await Plato.create(pickDishFields(req.body)))); }
   catch (error) { return res.status(error.name === 'ValidationError' ? 400 : error.code === 11000 ? 409 : 500).json({ error: error.name === 'ValidationError' ? error.message : error.code === 11000 ? 'Ya existe un plato con ese nombre normalizado.' : 'No se pudo crear el plato.' }); }
 });
-app.patch('/api/platos/:id', requireStaff('admin', 'manager'), async (req, res) => {
+app.patch('/api/platos/:id', requireStaff('admin', 'manager'), adminOnlyStock, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Identificador de plato inválido.' });
   try {
     const dish = await Plato.findByIdAndUpdate(req.params.id, { $set: pickDishFields(req.body) }, { new: true, runValidators: true });
     if (!dish) return res.status(404).json({ error: 'No se encontró el plato.' });
-    return res.json(dish);
+    return res.json(serializeDish(dish));
   } catch (error) { return res.status(error.name === 'ValidationError' ? 400 : 500).json({ error: error.name === 'ValidationError' ? error.message : 'No se pudo actualizar el plato.' }); }
 });
 app.delete('/api/platos/:id', requireStaff('admin', 'manager'), async (req, res) => {
@@ -98,12 +106,13 @@ app.post('/api/asistente', async (req, res) => {
         recommendedIds: Array.isArray(item.recommendedIds) ? item.recommendedIds.map(String).slice(0, 8) : []
       })).filter(item => item.text)
       : [];
-    const catalog = await Plato.find({ disponible: { $ne: false }, stock: { $gt: 0 } }).sort({ categoria: 1, nombre: 1 });
+    const greeting = greetingResponse(mensajeUsuario);
+    if (greeting) return res.status(200).json({ mensaje: greeting, platoRecomendado: null, recomendaciones: [], alternativas: [] });
+    const catalog = await Plato.find({}).sort({ categoria: 1, nombre: 1 });
     const uniqueCatalog = [...new Map(catalog.filter(item => item.nombre).map(item => [
       String(item.nombre).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/\s+/g, ' '), item
     ])).values()];
     if (!mensajeUsuario) return res.status(200).json({ mensaje: 'Cuéntame qué te provoca y buscaré opciones en nuestra carta.', platoRecomendado: null, recomendaciones: [], alternativas: [] });
-    if (!uniqueCatalog.length) return res.status(200).json({ mensaje: 'No hay productos disponibles en la carta por ahora.', platoRecomendado: null, recomendaciones: [], alternativas: [] });
     const result = await recommend(uniqueCatalog, mensajeUsuario, history);
     return res.status(200).json({
       mensaje: String(result?.mensaje || 'Encontré estas opciones en nuestra carta.'),
@@ -127,5 +136,6 @@ app.use((error, req, res, _next) => {
 
 await connectDatabase();
 await seedInitialMenu();
+await Plato.updateMany({ stock: { $exists: false } }, { $set: { stock: 40 } });
 const port = process.env.MENU_PORT || 4001;
 app.listen(port, () => console.log(`Menu + AI en http://localhost:${port}`));

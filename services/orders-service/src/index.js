@@ -2,9 +2,12 @@ import '../../common/env.js';
 import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
+import { randomUUID } from 'node:crypto';
 import Pedido from './models/Pedido.js';
 import PedidoActividad from './models/PedidoActividad.js';
 import Plato from './models/Plato.js';
+import CuentaCerrada from './models/CuentaCerrada.js';
+import MesaActiva from '../../common/models/MesaActiva.js';
 import { connectDatabase } from '../../common/database.js';
 import { requireStaff } from '../../common/staff-auth.js';
 
@@ -13,125 +16,187 @@ app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 app.get('/health', (_req, res) => res.json({ ok: true, servicio: 'orders-service' }));
 const cobroAlEnviar = () => process.env.COBRO_AL_ENVIAR !== 'false';
-const totalMesas = () => Math.max(1, Math.min(100, Number(process.env.TOTAL_MESAS || 12)));
-const mesaOcupadaFilter = mesa => ({ numeroMesa: mesa, mesaLiberada: { $ne: true }, estadoPago: { $ne: 'pagado' }, estado: { $ne: 'entregado' } });
 app.get('/api/configuracion', (_req, res) => res.json({ cobroAlEnviar: cobroAlEnviar() }));
-app.get('/api/pedidos/mesas/status', async (_req, res, next) => {
+app.get('/api/pedidos/mesas/estado', async (req, res, next) => {
   try {
-    const occupied = new Set((await Pedido.distinct('numeroMesa', { mesaLiberada: { $ne: true }, estadoPago: { $ne: 'pagado' }, estado: { $ne: 'entregado' } })).map(Number));
-    const mesas = Array.from({ length: totalMesas() }, (_, index) => {
+    const sesionMesa = String(req.query.sesionMesa || '');
+    const [activeOrders, tableLocks] = await Promise.all([
+      Pedido.find(activeOrderFilter).select('numeroMesa sesionMesa estado estadoPago').lean(),
+      MesaActiva.find({}).select('numeroMesa sesion').lean()
+    ]);
+    const occupied = new Set();
+    const ownerByTable = new Map();
+    for (const lock of tableLocks) {
+      occupied.add(lock.numeroMesa);
+      ownerByTable.set(lock.numeroMesa, lock.sesion);
+    }
+    for (const order of activeOrders) {
+      occupied.add(order.numeroMesa);
+      const owner = order.sesionMesa || null;
+      if (!ownerByTable.has(order.numeroMesa)) ownerByTable.set(order.numeroMesa, owner);
+      else if (ownerByTable.get(order.numeroMesa) !== owner) ownerByTable.set(order.numeroMesa, null);
+    }
+    const mesas = Array.from({ length: 12 }, (_, index) => {
       const numeroMesa = index + 1;
-      return { numeroMesa, ocupada: occupied.has(numeroMesa) };
+      const ocupada = occupied.has(numeroMesa);
+      return { numeroMesa, ocupada, puedePedirMas: ocupada && Boolean(sesionMesa && ownerByTable.get(numeroMesa) === sesionMesa) };
     });
-    return res.json({ mesas, ocupadas: mesas.filter(mesa => mesa.ocupada).map(mesa => mesa.numeroMesa), libres: mesas.filter(mesa => !mesa.ocupada).map(mesa => mesa.numeroMesa) });
+    return res.json({ mesas });
   } catch (error) { return next(error); }
 });
 const recordActivity = activity => PedidoActividad.create(activity).catch(error => console.error('No se pudo registrar actividad del pedido:', error.message));
 const activitySnapshot = pedido => ({ pedidoId: String(pedido._id), numeroMesa: pedido.numeroMesa, items: (pedido.items || []).map(item => ({ nombre: item.nombre, cantidad: item.cantidad })), total: pedido.total, estado: pedido.estado, estadoPago: pedido.estadoPago });
-const quantityMap = items => {
-  const quantities = new Map();
-  for (const item of items || []) {
-    const id = String(item.platoId);
-    quantities.set(id, (quantities.get(id) || 0) + Number(item.cantidad || 0));
-  }
-  return quantities;
-};
-const stockError = (dish, requested) => {
-  if (!dish || dish.disponible === false) return Object.assign(new Error('El plato solicitado ya no está disponible.'), { status: 400 });
-  return Object.assign(new Error(`Stock insuficiente para "${dish.nombre}". Quedan ${Math.max(0, Number(dish.stock || 0))} unidad(es) y solicitaste ${requested}.`), { status: 409 });
-};
-async function adjustStock(previousItems, nextItems) {
-  const previous = quantityMap(previousItems);
-  const next = quantityMap(nextItems);
-  const ids = new Set([...previous.keys(), ...next.keys()]);
-  const changes = [];
-  try {
-    for (const id of ids) {
-      const delta = (previous.get(id) || 0) - (next.get(id) || 0);
-      if (!delta) continue;
-      let dish;
-      if (delta > 0) {
-        dish = await Plato.findOneAndUpdate({ _id: id }, { $inc: { stock: delta } }, { new: true });
-      } else {
-        const requested = -delta;
-        dish = await Plato.findOneAndUpdate({ _id: id, disponible: true, stock: { $gte: requested } }, { $inc: { stock: -requested } }, { new: true });
-        if (!dish) dish = await Plato.findById(id).select('nombre stock disponible');
-        if (!dish || dish.disponible === false || Number(dish.stock || 0) < requested) throw stockError(dish, requested);
-      }
-      changes.push({ id, delta });
-    }
-  } catch (error) {
-    await Promise.all(changes.map(change => Plato.updateOne({ _id: change.id }, { $inc: { stock: -change.delta } })));
-    throw error;
-  }
-}
-async function priceAndPrepare(items) {
+const quantitiesByDish = items => (items || []).reduce((map, item) => {
+  const id = String(item.platoId);
+  map.set(id, (map.get(id) || 0) + Number(item.cantidad || 0));
+  return map;
+}, new Map());
+const isValidMesaSession = value => /^[a-zA-Z0-9-]{16,100}$/.test(String(value || ''));
+async function priceAndPrepare(items, previouslyReserved = []) {
   if (!Array.isArray(items) || !items.length || items.length > 30) throw Object.assign(new Error('El pedido debe incluir entre 1 y 30 platos.'), { status: 400 });
   const normalized = items.map(i => {
     if (!mongoose.isValidObjectId(i.platoId) || !Number.isInteger(Number(i.cantidad)) || Number(i.cantidad) < 1 || Number(i.cantidad) > 20) throw Object.assign(new Error('Hay un plato o cantidad inválida.'), { status: 400 });
     return { ...i, cantidad: Number(i.cantidad) };
   });
-  const dishes = await Plato.find({ _id: { $in: normalized.map(i => i.platoId) }, disponible: true });
+  const reserved = quantitiesByDish(previouslyReserved);
+  const requested = quantitiesByDish(normalized);
+  const dishes = await Plato.find({ _id: { $in: normalized.map(i => i.platoId) }, disponible: { $ne: false } });
   const dishById = new Map(dishes.map(p => [String(p._id), p]));
   if (dishes.length !== new Set(normalized.map(i => String(i.platoId))).size) throw Object.assign(new Error('Uno o más platos ya no están disponibles.'), { status: 400 });
+  for (const [id, quantity] of requested) {
+    const dish = dishById.get(id);
+    if (Number(dish.stock ?? 0) + (reserved.get(id) || 0) < quantity) throw Object.assign(new Error(`Stock insuficiente para ${dish.nombre}. Disponible: ${Number(dish.stock ?? 0) + (reserved.get(id) || 0)}.`), { status: 409 });
+  }
   const cooked = normalized.map(i => { const p = dishById.get(String(i.platoId)); return { platoId: p._id, nombre: p.nombre, precio: p.precio, cantidad: i.cantidad, extras: Array.isArray(i.extras) ? i.extras.map(String).slice(0, 12) : [], nota: String(i.nota || '').slice(0, 300) }; });
   const total = cooked.reduce((s, i) => s + i.precio * i.cantidad, 0);
   const estimated = Math.max(5, Math.min(120, Math.ceil(cooked.reduce((sum, i) => sum + Number(dishById.get(String(i.platoId)).tiempoPreparacion || 15) * i.cantidad, 0) / cooked.length)));
   return { cooked, total, estimated };
 }
+async function changeReservedStock(oldItems, newItems) {
+  const before = quantitiesByDish(oldItems);
+  const after = quantitiesByDish(newItems);
+  const changed = [...new Set([...before.keys(), ...after.keys()])].map(id => ({ id, delta: (after.get(id) || 0) - (before.get(id) || 0) })).filter(item => item.delta);
+  const decremented = [];
+  for (const item of changed.filter(row => row.delta > 0)) {
+    const result = await Plato.updateOne({ _id: item.id, disponible: { $ne: false }, stock: { $gte: item.delta } }, { $inc: { stock: -item.delta } });
+    if (!result.modifiedCount) {
+      if (decremented.length) await Plato.bulkWrite(decremented.map(row => ({ updateOne: { filter: { _id: row.id }, update: { $inc: { stock: row.delta } } } })));
+      const dish = await Plato.findById(item.id).select('nombre stock');
+      throw Object.assign(new Error(`Stock insuficiente para ${dish?.nombre || 'un plato'}. Disponible: ${Number(dish?.stock ?? 0)}.`), { status: 409 });
+    }
+    decremented.push(item);
+  }
+  const increased = changed.filter(row => row.delta < 0).map(row => ({ updateOne: { filter: { _id: row.id }, update: { $inc: { stock: -row.delta } } } }));
+  if (increased.length) await Plato.bulkWrite(increased);
+}
+async function restoreReservedStock(items) {
+  const quantities = quantitiesByDish(items);
+  const writes = [...quantities].map(([id, quantity]) => ({ updateOne: { filter: { _id: id }, update: { $inc: { stock: quantity } } } }));
+  if (writes.length) await Plato.bulkWrite(writes);
+}
+const activeOrderFilter = { estadoPago: { $ne: 'pagado' }, estado: { $nin: ['entregado', 'cancelado'] } };
+async function lockTable(mesa, sesionMesa, activeOrders) {
+  if (activeOrders.length && activeOrders.some(order => order.sesionMesa !== sesionMesa)) {
+    throw Object.assign(new Error('Esta mesa está ocupada hasta que el administrador la libere.'), { status: 409 });
+  }
+  let lock = await MesaActiva.findOne({ numeroMesa: mesa });
+  if (lock && lock.sesion !== sesionMesa) throw Object.assign(new Error('Esta mesa se encuentra ocupada hasta que el administrador la libere.'), { status: 409 });
+  if (!activeOrders.length) await CuentaCerrada.deleteOne({ numeroMesa: mesa });
+  let created = false;
+  if (!lock) {
+    try { lock = await MesaActiva.create({ numeroMesa: mesa, sesion: sesionMesa }); created = true; }
+    catch (error) {
+      if (error.code !== 11000) throw error;
+      lock = await MesaActiva.findOne({ numeroMesa: mesa });
+    }
+  }
+  if (!lock || lock.sesion !== sesionMesa) throw Object.assign(new Error('Esta mesa se encuentra ocupada hasta que el administrador la libere.'), { status: 409 });
+  return { lock, created };
+}
+async function assertMesaOwner(pedido, rawSession) {
+  const sesionMesa = String(rawSession || '');
+  const [lock, otherActiveOrder] = isValidMesaSession(sesionMesa)
+    ? await Promise.all([
+      MesaActiva.findOne({ numeroMesa: pedido.numeroMesa }).select('sesion').lean(),
+      Pedido.exists({ numeroMesa: pedido.numeroMesa, ...activeOrderFilter, sesionMesa: { $ne: sesionMesa } })
+    ])
+    : [null, true];
+  if (!lock || lock.sesion !== sesionMesa || pedido.sesionMesa !== sesionMesa || otherActiveOrder) {
+    throw Object.assign(new Error('No puedes operar en esta mesa: está ocupada hasta que el administrador la libere.'), { status: 409 });
+  }
+}
 app.post('/api/pedidos', async (req, res, next) => {
+  let reservedItems = [];
+  let reservedTableSession = null;
   try {
     const { numeroMesa, items } = req.body;
     const mesa = Number(numeroMesa);
-    if (!Number.isInteger(mesa) || mesa < 1 || mesa > 100 || !Array.isArray(items) || !items.length || items.length > 30) return res.status(400).json({ error: 'Indica una mesa entre 1 y 100 y hasta 30 platos.' });
-    if (await Pedido.exists(mesaOcupadaFilter(mesa))) return res.status(409).json({ error: 'Esta mesa se encuentra ocupada hasta que finalice su consumo actual.' });
+    if (!Number.isInteger(mesa) || mesa < 1 || mesa > 12 || !Array.isArray(items) || !items.length || items.length > 30) return res.status(400).json({ error: 'Indica una mesa entre 1 y 12 y hasta 30 platos.' });
+    const sesionMesa = isValidMesaSession(req.body.sesionMesa) ? String(req.body.sesionMesa) : randomUUID();
+    const activeOrders = await Pedido.find({ numeroMesa: mesa, ...activeOrderFilter });
+    const hadActiveOrders = activeOrders.length > 0;
+    const tableLock = await lockTable(mesa, sesionMesa, activeOrders);
+    reservedTableSession = { mesa, sesionMesa, hadActiveOrders, createdLock: tableLock.created };
     const { cooked, total, estimated } = await priceAndPrepare(items);
+    await changeReservedStock([], cooked);
+    reservedItems = cooked;
     const pendingPayment = cobroAlEnviar();
-    await adjustStock([], cooked);
-    let pedido;
-    try {
-      pedido = await Pedido.create({ numeroMesa: mesa, items: cooked, stockReservado: true, tiempoEstimadoMinutos: estimated, estado: pendingPayment ? 'pendiente_pago' : 'en_preparacion', estadoPago: 'pendiente', total });
-    } catch (error) {
-      await adjustStock(cooked, []);
-      throw error;
-    }
+    const pedido = await Pedido.create({ numeroMesa: mesa, sesionMesa, stockReservado: true, items: cooked, tiempoEstimadoMinutos: estimated, estado: pendingPayment ? 'pendiente_pago' : 'en_preparacion', estadoPago: 'pendiente', total });
+    reservedItems = [];
     void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_creado', actor: 'cliente' });
     res.status(201).json(pedido);
-  } catch (error) { next(error); }
+  } catch (error) {
+    if (reservedItems.length) await restoreReservedStock(reservedItems).catch(() => {});
+    if (reservedTableSession?.createdLock && !reservedTableSession.hadActiveOrders) {
+      const existing = await Pedido.exists({ numeroMesa: reservedTableSession.mesa, sesionMesa: reservedTableSession.sesionMesa, ...activeOrderFilter }).catch(() => true);
+      if (!existing) await MesaActiva.deleteOne({ numeroMesa: reservedTableSession.mesa, sesion: reservedTableSession.sesionMesa }).catch(() => {});
+    }
+    next(error);
+  }
 });
 app.patch('/api/pedidos/:id', async (req, res, next) => {
   try {
     const pedido = await Pedido.findById(req.params.id);
     if (!pedido) return res.status(404).json({ error: 'Pedido no encontrado.' });
+    await assertMesaOwner(pedido, req.body?.sesionMesa);
     if (pedido.estadoPago === 'pagado' || pedido.estado !== 'pendiente_pago') return res.status(409).json({ error: 'Solo puedes editar un pedido pendiente de pago y aún no enviado a cocina.' });
-    const { cooked, total, estimated } = await priceAndPrepare(req.body.items);
-    const previousItems = pedido.stockReservado ? pedido.items.map(item => item.toObject ? item.toObject() : item) : [];
-    await adjustStock(previousItems, cooked);
-    pedido.items = cooked; pedido.stockReservado = true; pedido.total = total; pedido.tiempoEstimadoMinutos = estimated;
-    try {
-      await pedido.save();
-    } catch (error) {
-      await adjustStock(cooked, previousItems);
-      throw error;
-    }
-    void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_modificado', actor: 'cliente' }); res.json(pedido);
+    const { cooked, total, estimated } = await priceAndPrepare(req.body.items, pedido.stockReservado ? pedido.items : []);
+    if (pedido.stockReservado) await changeReservedStock(pedido.items, cooked);
+    else { await changeReservedStock([], cooked); pedido.stockReservado = true; }
+    pedido.items = cooked; pedido.total = total; pedido.tiempoEstimadoMinutos = estimated;
+    await pedido.save(); void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_modificado', actor: 'cliente' }); res.json(pedido);
   } catch (error) { next(error); }
 });
 app.delete('/api/pedidos/:id', async (req, res, next) => {
   try {
     const pedido = await Pedido.findById(req.params.id);
     if (!pedido) return res.status(404).json({ error: 'Pedido no encontrado.' });
+    await assertMesaOwner(pedido, req.body?.sesionMesa);
     if (pedido.estadoPago === 'pagado' || pedido.estado !== 'pendiente_pago') return res.status(409).json({ error: 'Solo puedes cancelar un pedido pendiente de pago y aún no enviado a cocina.' });
-    const previousItems = pedido.stockReservado ? pedido.items.map(item => item.toObject ? item.toObject() : item) : [];
     await pedido.deleteOne();
-    await adjustStock(previousItems, []);
+    if (pedido.stockReservado) await restoreReservedStock(pedido.items);
     void recordActivity({ ...activitySnapshot(pedido), accion: 'pedido_cancelado', actor: 'cliente' }); res.json({ ok: true, id: req.params.id });
   } catch (error) { next(error); }
 });
 const listOrders = async (req, res, next) => {
   try {
     const filter = {};
-    if (req.query.mesa) filter.numeroMesa = Number(req.query.mesa);
+    if (!req.staff) {
+      const mesa = Number(req.query.mesa);
+      const sesionMesa = String(req.query.sesionMesa || '');
+      if (!Number.isInteger(mesa) || mesa < 1 || mesa > 12 || !isValidMesaSession(sesionMesa)) {
+        return res.status(400).json({ error: 'Indica una mesa y una sesión válidas para consultar sus pedidos.' });
+      }
+      const [lock, otherActiveOrder] = await Promise.all([
+        MesaActiva.findOne({ numeroMesa: mesa }).select('sesion').lean(),
+        Pedido.exists({ numeroMesa: mesa, ...activeOrderFilter, sesionMesa: { $ne: sesionMesa } })
+      ]);
+      if ((lock && lock.sesion !== sesionMesa) || otherActiveOrder) {
+        return res.status(409).json({ error: 'Esta mesa está ocupada hasta que el administrador la libere.' });
+      }
+      filter.numeroMesa = mesa;
+      filter.sesionMesa = sesionMesa;
+    } else if (req.query.mesa) filter.numeroMesa = Number(req.query.mesa);
     if (req.query.estadoPago === 'pendiente') filter.estadoPago = { $ne: 'pagado' };
     res.json(await Pedido.find(filter).sort({ fecha: -1 }).limit(200));
   } catch (error) { next(error); }
@@ -148,12 +213,20 @@ app.get('/api/pedidos/admin/actividad', requireStaff(), async (_req, res, next) 
   try { return res.json(await PedidoActividad.find({}).sort({ fecha: -1 }).limit(300).lean()); }
   catch (error) { return next(error); }
 });
-app.post('/api/pedidos/mesas/:mesa/liberar', requireStaff('admin', 'manager'), async (req, res, next) => {
+app.post('/api/pedidos/mesas/:mesa/liberar', requireStaff('admin'), async (req, res, next) => {
   try {
     const mesa = Number(req.params.mesa);
-    if (!Number.isInteger(mesa) || mesa < 1 || mesa > totalMesas()) return res.status(400).json({ error: 'Mesa no válida.' });
-    const result = await Pedido.updateMany(mesaOcupadaFilter(mesa), { $set: { mesaLiberada: true, estado: 'entregado' } });
-    return res.json({ ok: true, numeroMesa: mesa, liberada: true, pedidosLiberados: result.modifiedCount });
+    if (!Number.isInteger(mesa) || mesa < 1 || mesa > 12) return res.status(400).json({ error: 'Número de mesa inválido.' });
+    const orders = await Pedido.find({ numeroMesa: mesa, ...activeOrderFilter });
+    for (const order of orders) {
+      if (order.stockReservado) await restoreReservedStock(order.items);
+      order.estado = 'cancelado';
+      await order.save();
+      void recordActivity({ ...activitySnapshot(order), accion: 'mesa_liberada', actor: 'personal', rol: req.staff.role });
+    }
+    await MesaActiva.deleteOne({ numeroMesa: mesa });
+    await CuentaCerrada.deleteOne({ numeroMesa: mesa });
+    return res.json({ ok: true, numeroMesa: mesa, pedidosCancelados: orders.length, estado: 'libre' });
   } catch (error) { return next(error); }
 });
 app.patch('/api/pedidos/:id/estado', requireStaff('admin', 'manager', 'waiter', 'kitchen'), async (req, res, next) => {
@@ -174,6 +247,6 @@ app.patch('/api/pedidos/:id/estado', requireStaff('admin', 'manager', 'waiter', 
 app.use((error, _req, res, _next) => { console.error(error); res.status(error.status || 500).json({ error: error.status ? error.message : 'Ocurrió un error en pedidos.' }); });
 
 await connectDatabase();
-await Plato.updateMany({ stock: { $exists: false } }, { $set: { stock: 10 } });
+await MesaActiva.init();
 const port = process.env.ORDERS_PORT || 4002;
 app.listen(port, () => console.log(`Orders en http://localhost:${port}`));
